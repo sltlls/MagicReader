@@ -1,0 +1,11 @@
+{
+  "name": "magicreader",
+  "private": true,
+  "description": "MagicReader: local-first paper reader — PDF + Markdown notes side by side, highlights & annotations, screenshot excerpts, AI reading assistant, optional translation and Notion sync",
+  "dependencies": {
+    "pdfjs-dist": "6.5.438",
+    "markdown-it": "15.2.1",
+    "katex": "0.19.1",
+    "highlight.js": "11.11.1"
+  }
+}

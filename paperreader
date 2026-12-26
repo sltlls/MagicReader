@@ -1,0 +1,45 @@
+#!/bin/zsh
+# MagicReader 启动器：启动本机服务（127.0.0.1:8787）并用 Chrome 应用窗口打开
+set -e
+DIR="$HOME/Project/paper-reader"
+PORT="${PAPER_READER_PORT:-8787}"
+CFG="$HOME/.config/paper-reader"
+LOG="$CFG/server.log"
+PIDFILE="$CFG/server.pid"
+PY="/Users/jamesliu/miniconda3/envs/myenv/bin/python"
+URL="http://127.0.0.1:$PORT/"
+
+mkdir -p "$CFG"
+
+is_up() { curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$PORT/api/health"; }
+
+case "$1" in
+  stop)
+    if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || true; rm -f "$PIDFILE"; echo "已停止"; else echo "未运行"; fi
+    exit 0 ;;
+  status)
+    if is_up; then echo "运行中：$URL"; else echo "未运行"; fi
+    exit 0 ;;
+esac
+
+if ! is_up; then
+  if [ ! -x "$PY" ]; then PY="$(command -v python3)"; fi
+  nohup "$PY" "$DIR/server.py" --port "$PORT" >> "$LOG" 2>&1 &
+  echo $! > "$PIDFILE"
+  for i in {1..60}; do
+    is_up && break
+    sleep 0.25
+  done
+fi
+if ! is_up; then
+  echo "启动失败，查看日志：$LOG" >&2
+  tail -20 "$LOG" >&2 || true
+  exit 1
+fi
+if [ "$PAPER_READER_NO_OPEN" = "1" ]; then
+  echo "服务已启动：$URL"
+elif [ -d "/Applications/Google Chrome.app" ]; then
+  open -na "Google Chrome" --args --app="$URL" --window-size=1600,1020
+else
+  open "$URL"
+fi

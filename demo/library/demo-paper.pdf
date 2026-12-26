@@ -1,0 +1,87 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R /F2 10 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 949 >>
+stream
+BT /F2 20 Tf 60 730 Td (Toy Attention: A Small Demo Paper for MagicReader) Tj ET
+BT /F1 14 Tf 60 696 Td (Alice Example, Bob Example - Demo Institute) Tj ET
+BT /F2 17 Tf 60 662 Td (Abstract) Tj ET
+BT /F1 15 Tf 60 636 Td (We present a tiny encoder-decoder model that demonstrates) Tj ET
+BT /F1 15 Tf 60 610 Td (scaled dot-product attention on synthetic sequence tasks.) Tj ET
+BT /F1 15 Tf 60 584 Td (Despite its small size, the model reaches 81.2% accuracy,) Tj ET
+BT /F1 15 Tf 60 558 Td (outperforming a comparable recurrent baseline by 9.9 points.) Tj ET
+BT /F2 17 Tf 60 524 Td (1 Introduction) Tj ET
+BT /F1 15 Tf 60 498 Td (Attention lets a model weight every position of an input) Tj ET
+BT /F1 15 Tf 60 472 Td (sequence when producing each output token. In this demo) Tj ET
+BT /F1 15 Tf 60 446 Td (paper we keep the architecture minimal so that every step) Tj ET
+BT /F1 15 Tf 60 420 Td (of the computation can be traced by hand on one page.) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R /F2 10 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 865 >>
+stream
+BT /F2 17 Tf 60 722 Td (2 Method) Tj ET
+BT /F1 15 Tf 60 696 Td (Given queries Q, keys K and values V, scaled dot-product) Tj ET
+BT /F1 15 Tf 60 670 Td (attention is defined as softmax\(Q K^T / sqrt\(d_k\)\) V.) Tj ET
+BT /F1 15 Tf 60 644 Td (Each layer applies attention followed by a residual add and) Tj ET
+BT /F1 15 Tf 60 618 Td (layer normalization. Positional encodings are added to the) Tj ET
+BT /F1 15 Tf 60 592 Td (input embeddings before the first encoder block.) Tj ET
+BT /F2 17 Tf 60 558 Td (3 Experiments) Tj ET
+BT /F1 15 Tf 60 532 Td (We train on a synthetic copy-and-reverse task with 100k) Tj ET
+BT /F1 15 Tf 60 506 Td (examples. Table 1 reports accuracy on the held-out split.) Tj ET
+BT /F1 15 Tf 60 480 Td (The recurrent baseline reaches 71.3% and toy attention) Tj ET
+BT /F1 15 Tf 60 454 Td (with positional encodings reaches 81.2% accuracy.) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R /F2 10 0 R >> >> /Contents 8 0 R >>
+endobj
+8 0 obj
+<< /Length 673 >>
+stream
+BT /F2 17 Tf 60 722 Td (4 Limitations) Tj ET
+BT /F1 15 Tf 60 696 Td (The main limitation is that experiments only cover) Tj ET
+BT /F1 15 Tf 60 670 Td (synthetic sequences. Behaviour on natural language and) Tj ET
+BT /F1 15 Tf 60 644 Td (long documents remains untested in this demo.) Tj ET
+BT /F2 17 Tf 60 610 Td (5 Conclusion) Tj ET
+BT /F1 15 Tf 60 584 Td (Toy Attention is a compact, reproducible example of the) Tj ET
+BT /F1 15 Tf 60 558 Td (core ideas behind transformer models. All code and data) Tj ET
+BT /F1 15 Tf 60 532 Td (generation scripts are released for teaching purposes.) Tj ET
+BT /F1 15 Tf 60 506 Td (We hope readers find it a useful starting point.) Tj ET
+endstream
+endobj
+9 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+10 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+xref
+0 11
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000127 00000 n 
+0000000264 00000 n 
+0000001264 00000 n 
+0000001401 00000 n 
+0000002317 00000 n 
+0000002454 00000 n 
+0000003178 00000 n 
+0000003248 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R >>
+startxref
+3324
+%%EOF
