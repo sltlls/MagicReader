@@ -599,7 +599,7 @@ function buildLibItem(item) {
   const bits = [];
   const kindLabel = KIND_LABEL[item.kind];
   if (kindLabel) bits.push(kindLabel);
-  if (!item.has_pdf) bits.push('无 PDF');
+  if (!item.has_pdf && !item.has_html) bits.push('无 PDF');
   if (bits.length) {
     const sub = document.createElement('div');
     sub.className = 'lib-sub';
@@ -1783,10 +1783,15 @@ function showPdfEmpty(html) {
 
 async function openPdf(item) {
   destroyPdf();
+  hideWebViewer();
   $('pdf-empty').classList.add('hidden');
   const pdfTip = $('pdf-tip');
   if (pdfTip) pdfTip.classList.add('hidden');
   if (!item.has_pdf) {
+    if (item.has_html) {
+      await openWebReport(item);
+      return;
+    }
     showPdfEmpty('<div class="big">该来源没有 PDF</div><div class="sub">网页报告或调研报告只有笔记内容，右侧查看即可。</div>');
     return;
   }
@@ -1821,6 +1826,91 @@ async function openPdf(item) {
       if (err && err.name === 'RenderingCancelledException') return;
       showPdfEmpty(`<div class="big">PDF 加载失败</div><div class="sub">${escapeHtml(err.message || String(err))}</div>`);
     }
+  }
+}
+
+/* ---------- 网页报告快照阅读视图 ---------- */
+function hideWebViewer() {
+  const v = $('web-viewer');
+  if (v) v.classList.add('hidden');
+  const body = $('web-viewer-body');
+  if (body) body.innerHTML = '';
+}
+
+/** 在已解析的 HTML 文档上再做一遍前端清洗（去掉脚本/事件属性/危险链接），返回 article 元素。 */
+function sanitizeWebReportDoc(doc) {
+  const article = doc.querySelector('article.mr-web-report') || doc.body;
+  if (!article) return null;
+  article.querySelectorAll('script, style, iframe, frame, object, embed, form, input, button, select, textarea, link, meta, base, noscript, template, svg, canvas, video, audio, source').forEach((el) => el.remove());
+  for (const el of article.querySelectorAll('*')) {
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on') || name === 'style' || name === 'srcdoc') el.removeAttribute(attr.name);
+    }
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'a') {
+      const href = (el.getAttribute('href') || '').trim();
+      if (!/^https?:\/\//i.test(href)) el.removeAttribute('href');
+      el.setAttribute('target', '_blank');
+      el.setAttribute('rel', 'noopener noreferrer');
+    } else if (tag === 'img') {
+      const src = (el.getAttribute('src') || '').trim();
+      if (!/^(data:image\/(png|jpeg|jpg|webp|gif);base64,|https?:\/\/)/i.test(src)) {
+        el.removeAttribute('src');
+        if (!(el.getAttribute('alt') || '').trim()) el.remove();
+      }
+    }
+  }
+  return article;
+}
+
+async function openWebReport(item) {
+  const token = ++pdfState.token;
+  $('pdf-toolbar').classList.add('hidden');
+  const viewer = $('web-viewer');
+  const body = $('web-viewer-body');
+  $('web-viewer-title').textContent = displayTitle(item);
+  $('web-viewer-site').textContent = item.site_name || '';
+  const link = $('web-viewer-source');
+  if (item.source_url) {
+    link.href = item.source_url;
+    link.classList.remove('hidden');
+    link.title = item.source_url;
+  } else {
+    link.classList.add('hidden');
+  }
+  const added = item.added_at ? String(item.added_at).replace('T', ' ').slice(0, 16) : '';
+  $('web-viewer-time').textContent = added ? `抓取于 ${added}` : '';
+  viewer.classList.remove('hidden');
+  body.innerHTML = '';
+  const loading = document.createElement('div');
+  loading.className = 'web-viewer-loading';
+  loading.textContent = '正在加载网页快照…';
+  body.appendChild(loading);
+  try {
+    const res = await fetch(`/api/paper/${encodeURIComponent(item.id)}/html`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const html = await res.text();
+    if (token !== pdfState.token || !state.current || state.current.id !== item.id) return;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const article = sanitizeWebReportDoc(doc);
+    body.innerHTML = '';
+    if (!article) throw new Error('快照内容为空');
+    body.appendChild(document.importNode(article, true));
+    body.scrollTop = 0;
+  } catch (err) {
+    if (token !== pdfState.token) return;
+    body.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'empty-state';
+    const big = document.createElement('div');
+    big.className = 'big';
+    big.textContent = '网页快照加载失败';
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = err.message || String(err);
+    box.append(big, sub);
+    body.appendChild(box);
   }
 }
 
@@ -2498,6 +2588,21 @@ function initTranslateCardDrag() {
   }
 }
 
+let autoTranslateTimer = null;
+
+/** 划选即译：松开鼠标后稍作延迟再翻译，避免拖选过程中的中间选区误触发。 */
+function scheduleAutoTranslate() {
+  clearTimeout(autoTranslateTimer);
+  autoTranslateTimer = setTimeout(() => {
+    autoTranslateTimer = null;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+    const text = sel.toString();
+    if (!text.trim() || text !== state.translate.text) return;
+    translateSelection();
+  }, 250);
+}
+
 function onPdfMouseUp() {
   setTimeout(() => {
     if (state.crop.active) { hideTranslateButton(); return; }
@@ -2506,14 +2611,18 @@ function onPdfMouseUp() {
     const text = sel.toString();
     if (!text.trim()) { hideTranslateButton(); return; }
     const range = sel.getRangeAt(0);
-    if (!$('pdf-pages').contains(range.commonAncestorContainer)) { hideTranslateButton(); return; }
+    const inPdf = $('pdf-pages').contains(range.commonAncestorContainer);
+    const inWeb = $('web-viewer-body').contains(range.commonAncestorContainer);
+    if (!inPdf && !inWeb) { hideTranslateButton(); return; }
     state.translate.text = text;
     showTranslateButton(selectionEndRect(range));
-    if ($('auto-translate').checked) translateSelection();
+    if ($('auto-translate').checked) scheduleAutoTranslate();
   }, 0);
 }
 
 function resetTranslateUI() {
+  clearTimeout(autoTranslateTimer);
+  autoTranslateTimer = null;
   if (state.translate.controller) { state.translate.controller.abort(); state.translate.controller = null; }
   state.translate.streaming = false;
   state.translate.text = '';
@@ -3506,7 +3615,10 @@ async function buildAiContext(question, selectedText) {
 
 /* ---------- 论文 AI 上下文包：逐页文本 + 图表页图像（服务端缓存后拼成固定前缀） ---------- */
 function aiPdfSig(item) {
-  return item && item.has_pdf ? `${item.pdf_mtime ?? ''}:${item.pdf_size ?? ''}` : '';
+  if (!item) return '';
+  if (item.has_pdf) return `${item.pdf_mtime ?? ''}:${item.pdf_size ?? ''}`;
+  if (item.has_html) return `${item.html_mtime ?? ''}:${item.html_size ?? ''}`;
+  return '';
 }
 
 /** 等待当前论文的 pdf.js 文档就绪；超时或切换论文返回 null。 */
@@ -3620,6 +3732,7 @@ async function aiEnsureBundle(item, onProgress) {
           return info;
         }
       }
+      if (item.has_html && !item.has_pdf) throw new Error('网页报告上下文尚未就绪');
       const doc = await aiWaitPdfDoc(pid);
       if (!doc) throw new Error('PDF 尚未就绪');
       const total = doc.numPages;
@@ -3780,7 +3893,7 @@ async function loadAiHistory(item) {
       st.loaded = true;
       st.dirty = false;
       renderAiMessages();
-      if (item.has_pdf) aiEnsureBundle(item).catch(() => {});
+      if (item.has_pdf || item.has_html) aiEnsureBundle(item).catch(() => {});
     } catch (e) {
       if (state.current && state.current.id === pid) toast('读取对话记录失败');
     } finally {
@@ -4620,6 +4733,8 @@ function cloneConfigForEdit() {
     import_max_mb: cfg.import?.max_mb ?? 200,
     import_arxiv: cfg.import?.arxiv_enabled !== false,
     import_default_root: cfg.import?.default_root_id || '',
+    import_oa_lookup: cfg.import?.oa_lookup !== false,
+    import_contact_email: cfg.import?.contact_email || '',
     notion_enabled: !!cfg.notion?.enabled,
     notion_script: cfg.notion?.publish_script || '',
     llm_base_url: cfg.llm?.base_url ?? eff.base_url ?? '',
@@ -4701,10 +4816,12 @@ function renderSettings() {
       <h3>导入</h3>
       <div class="set-row"><span class="set-label">单文件大小上限（MB）</span><input id="set-max-mb" class="input sm" type="number" min="1" max="2048" value="${escapeHtml(String(d.import_max_mb))}"></div>
       <label class="set-row"><span class="set-label">启用从 arXiv 导入</span><input id="set-arxiv" type="checkbox" ${d.import_arxiv ? 'checked' : ''}></label>
+      <label class="set-row"><span class="set-label">论文页无 PDF 时查询开放获取版本</span><input id="set-oa-lookup" type="checkbox" ${d.import_oa_lookup ? 'checked' : ''}></label>
+      <div class="set-row"><span class="set-label">联系邮箱（可选）</span><input id="set-contact-email" class="input" type="email" value="${escapeHtml(d.import_contact_email || '')}" placeholder="例如 you@example.com（用于 Unpaywall 查询）" spellcheck="false"></div>
       <div class="set-row"><span class="set-label">默认导入目录</span><select id="set-default-import" class="input">
         <option value="">自动（第一个通用型文件夹根）</option>${importRootOpts}
       </select></div>
-      <span class="form-hint">拖拽导入和未指定目录的导入会保存到该根的 inbox 文件夹（平铺根则保存到根目录顶层）。</span>
+      <span class="form-hint">拖拽导入和未指定目录的导入会保存到该根的 inbox 文件夹（平铺根则保存到根目录顶层）。开放获取查询会按 DOI 依次查询 arXiv、OpenAlex，填写邮箱后还会查询 Unpaywall；不会绕过任何付费墙。</span>
     </section>
     <div class="set-group-title">可选增强</div>
     <section class="set-section" data-section="llm">
@@ -4778,6 +4895,8 @@ function collectSettingsDraft() {
     note_template: val('set-note-template'),
     import_max_mb: Number(val('set-max-mb')) || d.import_max_mb,
     import_arxiv: chk('set-arxiv', d.import_arxiv),
+    import_oa_lookup: chk('set-oa-lookup', d.import_oa_lookup),
+    import_contact_email: val('set-contact-email').trim(),
     import_default_root: val('set-default-import'),
     notion_enabled: chk('set-notion-enabled', d.notion_enabled),
     notion_script: val('set-notion-script').trim(),
@@ -4814,7 +4933,8 @@ function draftToConfig(d) {
     port: Number(d.port) || 8787,
     roots,
     note_template: d.note_template,
-    import: { max_mb: Number(d.import_max_mb) || 200, arxiv_enabled: !!d.import_arxiv, default_root_id: defImportRoot },
+    import: { max_mb: Number(d.import_max_mb) || 200, arxiv_enabled: !!d.import_arxiv, default_root_id: defImportRoot,
+              oa_lookup: d.import_oa_lookup !== false, contact_email: d.import_contact_email || null },
     notion: { enabled: !!d.notion_enabled, publish_script: d.notion_script || null },
     ai: { context_window: aiWindow, auto_compact_ratio: aiRatio, send_figures: d.ai_send_figures !== false },
   };
@@ -5162,6 +5282,8 @@ function openOnboarding() {
   const modal = $('onboarding-modal');
   if (!modal) return;
   setFormMsg('onboarding-msg', '');
+  const obAuto = $('onboarding-auto-translate');
+  if (obAuto) obAuto.checked = $('auto-translate').checked;
   modal.classList.remove('hidden');
 }
 
@@ -5349,20 +5471,20 @@ function updateImportDirList() {
   }
 }
 
+const LINK_IMPORT_HINT = 'arXiv 链接（含 /html/、ar5iv、arXiv DOI、Hugging Face papers）与 PDF 直链会保存为 PDF；会议 / 期刊论文页会尝试自动下载 PDF 或查找开放获取版本；需要登录或订阅的付费页面会提示手动下载后改用「本地 PDF」导入；普通网页（博客 / 技术报告）会保存为可离线阅读的网页快照。';
+
 function setImportTab(tab) {
   const d = state.importDialog;
-  d.tab = tab === 'arxiv' ? 'arxiv' : 'local';
+  d.tab = tab === 'link' ? 'link' : 'local';
   $('import-tab-local').classList.toggle('active', d.tab === 'local');
-  $('import-tab-arxiv').classList.toggle('active', d.tab === 'arxiv');
+  $('import-tab-link').classList.toggle('active', d.tab === 'link');
   $('imp-pane-local').classList.toggle('hidden', d.tab !== 'local');
-  $('imp-pane-arxiv').classList.toggle('hidden', d.tab !== 'arxiv');
-  const arxivOn = !state.config || !state.config.import || state.config.import.arxiv_enabled !== false;
-  $('imp-arxiv-go').disabled = !arxivOn || d.busy || !d.rootId;
-  const ah = $('imp-arxiv-hint');
-  if (ah) {
-    ah.textContent = arxivOn
-      ? '自动获取标题、作者、年份和摘要，并把 PDF 保存到上面选择的文件夹。'
-      : '已在设置中关闭从 arXiv 导入，可到「设置 → 导入」重新开启。';
+  $('imp-pane-link').classList.toggle('hidden', d.tab !== 'link');
+  $('imp-link-go').disabled = d.busy || !d.rootId;
+  const lh = $('imp-link-hint');
+  if (lh) {
+    const arxivOn = !state.config || !state.config.import || state.config.import.arxiv_enabled !== false;
+    lh.textContent = (arxivOn ? '' : '已在设置中关闭 arXiv 链接导入（其余链接不受影响）。') + LINK_IMPORT_HINT;
   }
 }
 
@@ -5381,6 +5503,29 @@ function renderImportResults() {
     st.className = 'imp-status ' + row.status;
     st.textContent = row.text;
     el.append(nm, st);
+    if (row.actions && row.actions.length) {
+      const acts = document.createElement('span');
+      acts.className = 'imp-actions';
+      for (const a of row.actions) {
+        if (a.href) {
+          const link = document.createElement('a');
+          link.className = 'imp-action';
+          link.href = a.href;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.textContent = a.label;
+          acts.appendChild(link);
+        } else {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'imp-action';
+          btn.textContent = a.label;
+          btn.addEventListener('click', a.onClick);
+          acts.appendChild(btn);
+        }
+      }
+      el.appendChild(acts);
+    }
     box.appendChild(el);
   }
 }
@@ -5417,7 +5562,7 @@ async function openImportDialog(tab = 'local') {
   setFormMsg('imp-msg', '');
   $('import-modal').classList.remove('hidden');
   renderImportDialog();
-  if (tab === 'arxiv') $('imp-arxiv-input').focus();
+  if (tab === 'link') $('imp-link-input').focus();
 }
 
 function closeImportDialog() {
@@ -5433,8 +5578,7 @@ function setImportBusy(busy) {
   state.importDialog.busy = busy;
   $('imp-root').disabled = busy || !importableRoots().length;
   $('imp-dir').disabled = busy || !importableRoots().length;
-  $('imp-arxiv-go').disabled = busy || !state.importDialog.rootId
-    || (state.config && state.config.import && state.config.import.arxiv_enabled === false);
+  $('imp-link-go').disabled = busy || !state.importDialog.rootId;
 }
 
 async function uploadPdfFile(file, rootId, dir) {
@@ -5500,40 +5644,44 @@ async function handleLocalImportFiles(fileList) {
   if (res.lastItem && state.byId.has(res.lastItem.id)) await openPaper(res.lastItem.id);
 }
 
-async function importFromArxiv(input, rootId, dir) {
+async function importFromLink(input, rootId, dir) {
   const body = { input };
   if (rootId) body.root_id = rootId;
   if (dir !== null && dir !== undefined) body.dir = dir;
-  const res = await fetch('/api/import/arxiv', { method: 'POST', headers: HDR_JSON, body: JSON.stringify(body) });
+  const res = await fetch('/api/import/url', { method: 'POST', headers: HDR_JSON, body: JSON.stringify(body) });
   const j = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(j.message || `导入失败（HTTP ${res.status}）`), { code: j.error, status: res.status });
   return j;
 }
 
-async function handleArxivImport() {
+async function handleLinkImport() {
   const d = state.importDialog;
   if (d.busy) return;
-  const input = $('imp-arxiv-input').value.trim();
-  if (!input) { setFormMsg('imp-msg', '请输入 arXiv 链接或编号', true); return; }
+  const input = $('imp-link-input').value.trim();
+  if (!input) { setFormMsg('imp-msg', '请输入链接或 arXiv 编号', true); return; }
   if (!d.rootId) { setFormMsg('imp-msg', '请先在设置里添加一个通用型文件夹根', true); return; }
   setFormMsg('imp-msg', '');
   setImportBusy(true);
-  const row = { name: input, status: 'busy', text: '获取 arXiv 信息并下载…' };
+  const row = { name: input, status: 'busy', text: '解析链接…', actions: [] };
   d.results.unshift(row);
   renderImportResults();
   try {
-    const j = await importFromArxiv(input, d.rootId, d.dir);
+    const j = await importFromLink(input, d.rootId, d.dir);
     if (j.existing) {
       row.status = 'skip';
       row.text = '已在库中';
-      toast('这篇论文已在库中：' + (j.title || input));
+      toast('这篇内容已在库中：' + (j.title || input));
+    } else if (j.kind === 'web_report') {
+      row.status = 'ok';
+      row.text = '已保存为网页报告' + (j.path ? '：' + j.path : '');
+      toast('已保存网页报告：' + (j.title || input));
     } else {
       row.status = 'ok';
       row.text = '已导入' + (j.path ? '：' + j.path : '');
       toast('已导入：' + (j.title || input));
     }
     if (j.title) row.name = j.title;
-    $('imp-arxiv-input').value = '';
+    $('imp-link-input').value = '';
     setImportBusy(false);
     renderImportResults();
     await loadLibrary();
@@ -5548,6 +5696,12 @@ async function handleArxivImport() {
   } catch (e) {
     row.status = 'err';
     row.text = e.message || '导入失败';
+    if (e.code === 'paywalled' || e.code === 'pdf_unavailable') {
+      const actions = [];
+      if (/^https?:\/\//i.test(input)) actions.push({ label: '打开原链接', href: input });
+      actions.push({ label: '改用本地 PDF', onClick: () => { setImportTab('local'); $('imp-files').click(); } });
+      row.actions = actions;
+    }
     setImportBusy(false);
     renderImportResults();
     setFormMsg('imp-msg', e.message || '导入失败', true);
@@ -5640,7 +5794,7 @@ function bindEvents() {
   $('import-close').addEventListener('click', closeImportDialog);
   $('imp-done').addEventListener('click', closeImportDialog);
   $('import-tab-local').addEventListener('click', () => setImportTab('local'));
-  $('import-tab-arxiv').addEventListener('click', () => setImportTab('arxiv'));
+  $('import-tab-link').addEventListener('click', () => { setImportTab('link'); $('imp-link-input').focus(); });
   $('imp-root').addEventListener('change', (e) => {
     const d = state.importDialog;
     d.rootId = e.target.value || null;
@@ -5665,9 +5819,9 @@ function bindEvents() {
     e.target.value = '';
     if (files.length) handleLocalImportFiles(files);
   });
-  $('imp-arxiv-go').addEventListener('click', handleArxivImport);
-  $('imp-arxiv-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); handleArxivImport(); }
+  $('imp-link-go').addEventListener('click', handleLinkImport);
+  $('imp-link-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); handleLinkImport(); }
   });
   initDropImport();
   $('settings-body').addEventListener('change', (e) => {
@@ -5919,6 +6073,7 @@ function bindEvents() {
   initPdfGestures();
 
   $('pdf-container').addEventListener('mouseup', onPdfMouseUp);
+  $('web-viewer-body').addEventListener('mouseup', onPdfMouseUp);
   document.addEventListener('mousedown', (e) => {
     const t = e.target;
     if (!(t && t.closest && t.closest('#sel-toolbar'))) {
@@ -6050,6 +6205,12 @@ function bindEvents() {
   $('auto-translate').addEventListener('change', (e) => {
     localStorage.setItem('paperReader.autoTranslate', e.target.checked ? '1' : '0');
   });
+  $('onboarding-auto-translate').addEventListener('change', (e) => {
+    const on = e.target.checked;
+    $('auto-translate').checked = on;
+    localStorage.setItem('paperReader.autoTranslate', on ? '1' : '0');
+    toast(on ? '已开启「划选即译」：选中文字松开鼠标即自动翻译' : '已关闭「划选即译」：选中文字后点「译」按钮翻译');
+  });
 
   window.addEventListener('resize', () => {
     if (pdfState.zoomMode === 'fit') fitWidth();
@@ -6165,7 +6326,7 @@ async function loadHealth() {
 function showEmptyLibrary() {
   setNoteStatus('');
   $('doc-title').textContent = '';
-  showPdfEmpty(`<div class="big">还没有论文</div><div class="sub">导入本地 PDF 或从 arXiv 导入，也可以在设置里添加已有的 PDF 文件夹；还可以把 PDF 直接拖进窗口。</div><div class="empty-actions"><button class="text-btn primary" id="empty-import">导入 PDF</button><button class="text-btn" id="empty-open-settings">打开设置</button></div>`);
+  showPdfEmpty(`<div class="big">还没有论文</div><div class="sub">导入本地 PDF 或粘贴链接（arXiv / 会议 / 期刊 / 网页），也可以在设置里添加已有的 PDF 文件夹；还可以把 PDF 直接拖进窗口。</div><div class="empty-actions"><button class="text-btn primary" id="empty-import">导入 PDF</button><button class="text-btn" id="empty-open-settings">打开设置</button></div>`);
   const b = $('empty-open-settings');
   if (b) b.addEventListener('click', () => openSettings('roots'));
   const imp = $('empty-import');

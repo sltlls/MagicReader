@@ -8,14 +8,18 @@ Markdown 笔记读写、多色批注与截图资产、流式翻译与 AI 辅读�
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
+import contextlib
 import hashlib
+import ipaddress
 import json
 import math
 import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -24,9 +28,11 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from html import escape as html_escape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, AsyncIterator
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -66,6 +72,21 @@ ARXIV_API_BASE = "https://export.arxiv.org/api/query"
 ARXIV_PDF_BASE = "https://arxiv.org/pdf"
 ARXIV_UA = "MagicReader/1.0"
 ARXIV_ID_RE = re.compile(r"^((?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7}))(v\d+)?$")
+ARXIV_HOSTS = {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}
+AR5IV_HOSTS = {"ar5iv.org", "www.ar5iv.org", "ar5iv.labs.arxiv.org"}
+ARXIV_OA_BASE = "https://export.arxiv.org/api/query"
+OPENALEX_BASE = "https://api.openalex.org/works"
+UNPAYWALL_BASE = "https://api.unpaywall.org/v2"
+IMPORT_UA = "MagicReader/1.0 (link import)"
+IMPORT_MAX_HTML_BYTES = 5 * 1024 * 1024
+IMPORT_MAX_IMAGES = 40
+IMPORT_MAX_IMAGE_BYTES = 4 * 1024 * 1024
+IMPORT_MAX_SNAPSHOT_BYTES = 30 * 1024 * 1024
+IMPORT_MAX_REDIRECTS = 5
+IMPORT_SNAPSHOT_MARKER = "MagicReader snapshot"
+_URL_GUARD = True  # 测试可用 monkeypatch 关掉内网地址校验
+_DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 HIGHLIGHT_COLORS = ("yellow", "green", "blue", "pink")
 ANNOTATION_TYPES = ("highlight", "image")
 MAX_ANNOTATION_TEXT = 4000
@@ -304,7 +325,7 @@ def _empty_config() -> dict[str, Any]:
         "port": 8787,
         "roots": [],
         "note_template": DEFAULT_NOTE_TEMPLATE,
-        "import": {"max_mb": 200, "arxiv_enabled": True, "default_root_id": None},
+        "import": {"max_mb": 200, "arxiv_enabled": True, "default_root_id": None, "oa_lookup": True, "contact_email": None},
         "notion": {"enabled": False, "publish_script": None},
         "ai": _default_ai_settings(),
     }
@@ -373,6 +394,15 @@ def validate_config(raw: dict[str, Any], existing: dict[str, Any] | None = None,
         default_root_id = None
     if default_root_id is not None and not isinstance(default_root_id, str):
         raise ApiError(400, "invalid_import_root", "默认导入根必须是通用型文件夹根的 id")
+    oa_lookup = imp.get("oa_lookup", True)
+    if not isinstance(oa_lookup, bool):
+        raise ApiError(400, "invalid_config", "import.oa_lookup 必须是布尔值")
+    contact_email = imp.get("contact_email")
+    if isinstance(contact_email, str):
+        contact_email = contact_email.strip() or None
+    if contact_email is not None:
+        if not isinstance(contact_email, str) or len(contact_email) > 200 or not _EMAIL_RE.fullmatch(contact_email):
+            raise ApiError(400, "invalid_contact_email", "联系邮箱格式不正确（用于开放获取检索服务，可留空）")
 
     roots_raw = raw.get("roots", [])
     if not isinstance(roots_raw, list):
@@ -472,7 +502,8 @@ def validate_config(raw: dict[str, Any], existing: dict[str, Any] | None = None,
 
     cfg: dict[str, Any] = {
         "version": 1, "port": port, "roots": roots, "note_template": note_template,
-        "import": {"max_mb": max_mb, "arxiv_enabled": arxiv_enabled, "default_root_id": default_root_id},
+        "import": {"max_mb": max_mb, "arxiv_enabled": arxiv_enabled, "default_root_id": default_root_id,
+                   "oa_lookup": oa_lookup, "contact_email": contact_email},
         "notion": {"enabled": n_enabled, "publish_script": script},
         "ai": ai_cfg,
     }
@@ -831,6 +862,44 @@ def _iter_folder_pdfs(root_path: Path, recursive: bool) -> list[Path]:
     return out
 
 
+def _iter_folder_html(root_path: Path, recursive: bool) -> list[Path]:
+    """列出 folder 根下的 .html/.htm 文件（跳过隐藏目录、node_modules 与符号链接目录）。"""
+    out: list[Path] = []
+    if not root_path.is_dir():
+        return out
+    exts = (".html", ".htm")
+    if recursive:
+        for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not d.startswith(".") and d != "node_modules" and not (base / d).is_symlink()
+            )
+            for fn in sorted(filenames):
+                if fn.startswith(".") or not fn.lower().endswith(exts):
+                    continue
+                p = base / fn
+                if p.is_file():
+                    out.append(p)
+    else:
+        for p in sorted(root_path.iterdir()):
+            if p.is_file() and not p.name.startswith(".") and p.name.lower().endswith(exts):
+                out.append(p)
+    return out
+
+
+def _is_web_report_file(path: Path, entry: dict[str, Any] | None = None) -> bool:
+    """判断 HTML 文件是否为 MagicReader 网页报告快照（meta 标记或文件头快照标记）。"""
+    if isinstance(entry, dict) and entry.get("kind") == "web_report":
+        return True
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    return IMPORT_SNAPSHOT_MARKER.encode("utf-8") in head
+
+
 def _resolve_binding(binding: str, root_path: Path, notes_dir: Path | None) -> Path | None:
     b = Path(binding).expanduser()
     if b.is_absolute():
@@ -900,14 +969,15 @@ def _scan_archive_root(root: dict[str, Any]) -> list[dict[str, Any]]:
             "kind": entry.get("kind") or "paper",
             "arxiv_id": entry.get("arxiv_id"),
             "notion_url": entry.get("notion_url"), "notion_page_id": entry.get("notion_page_id"),
-            "has_pdf": has_pdf, "has_note": md is not None,
+            "has_pdf": has_pdf, "has_html": False, "has_note": md is not None,
             "note_name": md.name if md else None, "note_etag": note_etag, "note_mtime": note_mtime,
-            "sync": sync,
+            "sync": sync, "source_url": entry.get("source_url"), "site_name": None,
             "root_id": root["id"], "root_type": "archive", "root_name": root.get("name") or root_path.name,
             "rel_path": rel, "dir_rel": dir_rel,
-            "pdf_mtime": pdf_mtime, "pdf_size": pdf_size, "added_at": None,
+            "pdf_mtime": pdf_mtime, "pdf_size": pdf_size, "html_mtime": None, "html_size": None,
+            "added_at": None,
         }
-        return {"item": item, "root": root, "pdf": pdf, "note": note, "base": dir_path}
+        return {"item": item, "root": root, "pdf": pdf, "html": None, "note": note, "base": dir_path}
 
     index_entries: list[dict[str, Any]] = []
     try:
@@ -934,6 +1004,41 @@ def _scan_archive_root(root: dict[str, Any]) -> list[dict[str, Any]]:
             if dir_path.is_dir() and not dir_path.name.startswith(".") and dir_path.name not in seen:
                 seen.add(dir_path.name)
                 records.append(make_record({}, dir_path))
+    return records
+
+
+def _scan_folder_html_records(root: dict[str, Any], root_path: Path, papers_meta: dict[str, Any]) -> list[dict[str, Any]]:
+    """扫描 folder 根下的网页报告快照（.html），生成 has_html 条目记录。"""
+    records: list[dict[str, Any]] = []
+    for html in _iter_folder_html(root_path, bool(root.get("recursive", True))):
+        rel = html.relative_to(root_path).as_posix()
+        md_meta = papers_meta.get(rel) if isinstance(papers_meta.get(rel), dict) else {}
+        if not _is_web_report_file(html, md_meta):
+            continue
+        try:
+            st = html.stat()
+        except OSError:
+            continue
+        note = _resolve_folder_note(root, html, rel, md_meta)
+        has_note = note.is_file()
+        note_mtime, note_etag = _note_meta(note, has_note)
+        parent = Path(rel).parent.as_posix()
+        dir_rel = "" if parent == "." else parent
+        category = dir_rel.split("/")[0] if dir_rel else None
+        title = md_meta.get("title_override") or md_meta.get("title") or html.stem
+        item = {
+            "id": f"fld__{root['id']}__{_sha1(rel)[:10]}", "source": "folder",
+            "title": str(title), "method": html.stem, "category": category, "section": None,
+            "kind": "web_report", "arxiv_id": None, "notion_url": None, "notion_page_id": None,
+            "has_pdf": False, "has_html": True, "has_note": has_note,
+            "note_name": note.name if has_note else None,
+            "note_etag": note_etag, "note_mtime": note_mtime, "sync": None,
+            "source_url": md_meta.get("source_url"), "site_name": md_meta.get("site_name"),
+            "root_id": root["id"], "root_type": "folder", "root_name": root.get("name") or root_path.name,
+            "rel_path": rel, "dir_rel": dir_rel, "pdf_mtime": None, "pdf_size": None,
+            "html_mtime": st.st_mtime, "html_size": st.st_size, "added_at": md_meta.get("added_at"),
+        }
+        records.append({"item": item, "root": root, "pdf": None, "html": html, "note": note, "base": html.parent})
     return records
 
 
@@ -968,13 +1073,14 @@ def _scan_folder_root(root: dict[str, Any], skip_sizes: set[int]) -> list[dict[s
                 "id": "pdf__" + _sha256(pdf.name)[:12], "source": "loose",
                 "title": pdf.stem, "method": pdf.stem, "category": "未归档 PDF", "section": None,
                 "kind": "paper", "arxiv_id": None, "notion_url": None, "notion_page_id": None,
-                "has_pdf": True, "has_note": has_note, "note_name": md.name if has_note else None,
+                "has_pdf": True, "has_html": False, "has_note": has_note, "note_name": md.name if has_note else None,
                 "note_etag": note_etag, "note_mtime": note_mtime, "sync": None,
+                "source_url": None, "site_name": None,
                 "root_id": "loose", "root_type": "folder", "root_name": root.get("name") or root_path.name,
                 "rel_path": rel, "dir_rel": "", "pdf_mtime": st.st_mtime, "pdf_size": st.st_size,
-                "added_at": None,
+                "html_mtime": None, "html_size": None, "added_at": None,
             }
-            rec = {"item": item, "root": root, "pdf": pdf, "note": md, "base": pdf.parent}
+            rec = {"item": item, "root": root, "pdf": pdf, "html": None, "note": md, "base": pdf.parent}
             loose_records.append((st.st_mtime, rec))
             continue
         md_meta = papers_meta.get(rel) if isinstance(papers_meta.get(rel), dict) else {}
@@ -990,13 +1096,16 @@ def _scan_folder_root(root: dict[str, Any], skip_sizes: set[int]) -> list[dict[s
             "title": str(title), "method": pdf.stem, "category": category, "section": None,
             "kind": "paper", "arxiv_id": md_meta.get("arxiv_id"),
             "notion_url": None, "notion_page_id": None,
-            "has_pdf": True, "has_note": has_note, "note_name": note.name if has_note else None,
+            "has_pdf": True, "has_html": False, "has_note": has_note, "note_name": note.name if has_note else None,
             "note_etag": note_etag, "note_mtime": note_mtime, "sync": None,
+            "source_url": md_meta.get("source_url"), "site_name": None,
             "root_id": root["id"], "root_type": "folder", "root_name": root.get("name") or root_path.name,
             "rel_path": rel, "dir_rel": dir_rel, "pdf_mtime": st.st_mtime, "pdf_size": st.st_size,
-            "added_at": md_meta.get("added_at"),
+            "html_mtime": None, "html_size": None, "added_at": md_meta.get("added_at"),
         }
-        records.append({"item": item, "root": root, "pdf": pdf, "note": note, "base": pdf.parent})
+        records.append({"item": item, "root": root, "pdf": pdf, "html": None, "note": note, "base": pdf.parent})
+    if not legacy_loose:
+        records.extend(_scan_folder_html_records(root, root_path, papers_meta))
     if legacy_loose:
         loose_records.sort(key=lambda pair: pair[0], reverse=True)
         records = [rec for _mtime, rec in loose_records]
@@ -1080,19 +1189,55 @@ def _norm_ws(text: str) -> str:
 
 
 def parse_arxiv_input(text: str) -> tuple[str, str] | None:
-    """解析 arXiv 链接或编号，返回 (无版本号 id, 原始 id)；无法识别返回 None。"""
+    """解析 arXiv 链接或编号，返回 (无版本号 id, 原始 id)；无法识别返回 None。
+
+    支持 abs / pdf / html / format / e-print / ps 路径、ar5iv、arXiv DOI
+    （doi.org/10.48550/arXiv.<id>）、Hugging Face papers、alphaXiv，以及裸 ID。
+    """
     if not isinstance(text, str):
         return None
     s = re.sub(r"(?i)^arxiv:\s*", "", text.strip())
     if not s:
         return None
-    url_like = re.match(r"(?i)^(?:https?://)?(?:www\.|export\.)?arxiv\.org/(abs|pdf)/(.+)$", s)
-    if url_like:
-        tail = re.split(r"[?#]", url_like.group(2), maxsplit=1)[0].strip().strip("/")
-        if url_like.group(1) == "pdf" and tail.lower().endswith(".pdf"):
+    cand: str | None = None
+    if re.match(r"(?i)^https?://", s):
+        cand = s
+    elif re.match(r"(?i)^(?:www\.|export\.)?arxiv\.org/", s) or re.match(r"(?i)^(?:www\.)?ar5iv\.org/|^ar5iv\.labs\.arxiv\.org/", s) \
+            or re.match(r"(?i)^(?:www\.)?huggingface\.co/papers/", s) or re.match(r"(?i)^(?:www\.)?alphaxiv\.org/", s):
+        cand = "https://" + s
+    if cand is not None:
+        try:
+            u = urlsplit(cand)
+        except ValueError:
+            return None
+        host = (u.hostname or "").lower()
+        path = re.sub(r"/+", "/", u.path or "")
+        tail: str | None = None
+        if host in ARXIV_HOSTS:
+            m = re.match(r"^/(?:abs|pdf|html|format|e-print|ps)/(.+)$", path)
+            if m:
+                tail = m.group(1)
+        elif host in AR5IV_HOSTS:
+            m = re.match(r"^/(?:abs|html)/(.+)$", path)
+            if m:
+                tail = m.group(1)
+        elif host == "huggingface.co" and path.startswith("/papers/"):
+            tail = path[len("/papers/"):].split("/", 1)[0]
+        elif host in ("doi.org", "dx.doi.org"):
+            m = re.match(r"(?i)^/10\.48550/arxiv\.(.+)$", path)
+            if m:
+                tail = m.group(1)
+        elif host in ("alphaxiv.org", "www.alphaxiv.org"):
+            m = re.match(r"^/(?:abs|overview|html)/(.+)$", path)
+            if m:
+                tail = m.group(1)
+        if tail is None:
+            return None
+        tail = tail.strip().strip("/")
+        if tail.lower().endswith(".pdf"):
             tail = tail[:-4]
         s = tail
-    elif "://" in s or "/abs/" in s or "/pdf/" in s:
+    elif "://" in s or "/abs/" in s or "/pdf/" in s or "/html/" in s:
         return None
     m = ARXIV_ID_RE.fullmatch(s)
     if not m:
@@ -1119,21 +1264,7 @@ def sanitize_pdf_filename(name: str, fallback: str = "import.pdf", max_len: int 
 
 def _unique_pdf_target(dir_path: Path, filename: str) -> Path:
     """在目标目录中取不冲突的 PDF 路径：已存在则依次尝试 <stem> (2).pdf、(3)…（上限 99）。"""
-    stem = filename[:-4] if filename.lower().endswith(".pdf") else filename
-    target = dir_path / (stem + ".pdf")
-    if not target.exists():
-        return target
-    for n in range(2, 100):
-        cand = dir_path / f"{stem} ({n}).pdf"
-        if not cand.exists():
-            return cand
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    cand = dir_path / f"{stem}-{stamp}.pdf"
-    k = 2
-    while cand.exists():
-        cand = dir_path / f"{stem}-{stamp}-{k}.pdf"
-        k += 1
-    return cand
+    return _unique_target(dir_path, filename, ".pdf")
 
 
 def _importable_roots(cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1205,21 +1336,30 @@ def _new_part_path(dir_path: Path, stem: str) -> Path:
     return dir_path / f".{safe}.{secrets.token_hex(4)}.part"
 
 
-def _find_record_by_pdf(root_id: str, pdf_path: Path) -> dict[str, Any] | None:
-    """在扫描结果中查找 root_id 下对应 PDF 路径的记录。"""
+def _find_record_by_path(root_id: str, path: Path) -> dict[str, Any] | None:
+    """在扫描结果中查找 root_id 下对应 PDF 或网页报告路径的记录。"""
     try:
-        target = pdf_path.resolve()
+        target = path.resolve()
     except OSError:
         return None
     for rec in _scan():
-        if rec["item"].get("root_id") != root_id or not rec.get("pdf"):
+        if rec["item"].get("root_id") != root_id:
             continue
-        try:
-            if rec["pdf"].resolve() == target:
-                return rec
-        except OSError:
-            continue
+        for key in ("pdf", "html"):
+            p = rec.get(key)
+            if not p:
+                continue
+            try:
+                if p.resolve() == target:
+                    return rec
+            except OSError:
+                continue
     return None
+
+
+def _find_record_by_pdf(root_id: str, pdf_path: Path) -> dict[str, Any] | None:
+    """在扫描结果中查找 root_id 下对应 PDF 路径的记录。"""
+    return _find_record_by_path(root_id, pdf_path)
 
 
 async def _stream_upload_to_part(request: Request, target_dir: Path, stem: str, max_bytes: int, max_mb: int) -> tuple[Path, str]:
@@ -1350,6 +1490,871 @@ async def _download_arxiv_pdf(versioned_id: str, target_dir: Path, stem: str, ma
     except OSError as exc:
         tmp.unlink(missing_ok=True)
         raise ApiError(500, "write_failed", f"写入失败：{type(exc).__name__}") from exc
+
+
+# --------------------------------------------------------------------------- link import helpers
+PAYWALL_MESSAGE = "该链接需要登录或订阅才能下载全文，无法自动获取。请先在浏览器中下载 PDF，再用「本地文件」导入。"
+_HTML_CONTENT_TYPES = {"text/html", "application/xhtml+xml"}
+_PDF_CONTENT_TYPES = {"application/pdf", "application/x-pdf"}
+_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+_DROP_TAGS = {"script", "style", "iframe", "frame", "frameset", "object", "embed", "applet", "form", "input",
+              "button", "select", "textarea", "link", "meta", "base", "noscript", "template", "svg", "canvas",
+              "video", "audio", "source", "track", "map", "area", "dialog"}
+_ALLOWED_ATTRS = {"a": {"href", "title"}, "img": {"src", "alt", "title", "width", "height"},
+                  "td": {"colspan", "rowspan"}, "th": {"colspan", "rowspan"}}
+_WEB_REPORT_STYLE = (
+    ".mr-web-report{max-width:820px;margin:0 auto;padding:24px;color:#1f2328;word-break:break-word;"
+    "font:16px/1.75 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif}"
+    ".mr-web-report h1,.mr-web-report h2,.mr-web-report h3,.mr-web-report h4{line-height:1.35;margin:1.4em 0 .6em}"
+    ".mr-web-report img{max-width:100%;height:auto}"
+    ".mr-web-report pre{overflow:auto;background:#f6f8fa;padding:12px;border-radius:6px}"
+    ".mr-web-report code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em}"
+    ".mr-web-report pre code{background:none;padding:0}"
+    ".mr-web-report blockquote{margin:1em 0;padding:.2em 1em;border-left:4px solid #d0d7de;color:#57606a}"
+    ".mr-web-report table{border-collapse:collapse;display:block;overflow:auto;max-width:100%}"
+    ".mr-web-report th,.mr-web-report td{border:1px solid #d0d7de;padding:6px 10px}"
+    ".mr-web-report a{color:#0969da}"
+    ".mr-web-report figure{margin:1em 0}"
+)
+
+
+def _normalize_doi(raw: Any) -> str | None:
+    """把 DOI 文本（可带 https://doi.org/ 或 doi: 前缀）规范化为裸 DOI；不合法返回 None。"""
+    if not isinstance(raw, str):
+        return None
+    s = re.sub(r"(?i)^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", raw.strip()).strip()
+    if not s or len(s) > 200:
+        return None
+    return s if _DOI_RE.fullmatch(s) else None
+
+
+def _normalize_link_input(raw: Any) -> str:
+    """把用户输入规范化为 http(s) URL（裸 DOI 转 doi.org、无协议域名补 https）；不合法抛 ApiError。"""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ApiError(400, "invalid_url", "请输入链接")
+    s = raw.strip()
+    if len(s) > 2000:
+        raise ApiError(400, "invalid_url", "链接过长")
+    if _DOI_RE.fullmatch(s):
+        return "https://doi.org/" + s
+    if not re.match(r"(?i)^https?://", s):
+        if "://" in s:
+            raise ApiError(400, "unsupported_url", "只支持 http/https 链接")
+        if re.match(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:[:/?#]|$)", s):
+            s = "https://" + s
+        else:
+            raise ApiError(400, "invalid_url", "无法识别的链接，请粘贴完整的 http(s) 网址")
+    try:
+        u = urlsplit(s)
+        host = u.hostname
+    except ValueError as exc:
+        raise ApiError(400, "invalid_url", "链接格式不正确") from exc
+    if not host:
+        raise ApiError(400, "invalid_url", "链接缺少主机名")
+    return s
+
+
+def _url_key(url: str) -> str:
+    """来源链接去重键：忽略协议/主机大小写、默认端口、片段与末尾斜杠。"""
+    try:
+        u = urlsplit(url.strip())
+    except ValueError:
+        return url.strip()
+    scheme = (u.scheme or "https").lower()
+    netloc = (u.netloc or "").lower()
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    if scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    path = u.path.rstrip("/") or "/"
+    return f"{scheme}://{netloc}{path}" + (f"?{u.query}" if u.query else "")
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """判断 IP 是否属于公网可路由地址（IPv4 映射的 IPv6 先还原为 IPv4）。"""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_global) and not ip.is_multicast
+
+
+async def _validate_import_url(url: str) -> None:
+    """校验待抓取 URL：仅允许 http/https，默认禁止解析到本机/内网/保留地址（防 SSRF）。"""
+    try:
+        u = urlsplit(url)
+        host = u.hostname
+    except ValueError as exc:
+        raise ApiError(400, "invalid_url", "链接格式不正确") from exc
+    if u.scheme not in ("http", "https") or not host:
+        raise ApiError(400, "unsupported_url", "只支持 http/https 链接")
+    if not _URL_GUARD:
+        return
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not _is_public_ip(literal):
+            raise ApiError(400, "blocked_host", "出于安全考虑，不允许导入本机或内网地址")
+        return
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ApiError(400, "blocked_host", "出于安全考虑，不允许导入本机或内网地址")
+    port = u.port or (443 if u.scheme == "https" else 80)
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, OSError) as exc:
+        raise ApiError(502, "fetch_failed", f"无法解析域名：{host}") from exc
+    if not infos:
+        raise ApiError(502, "fetch_failed", f"无法解析域名：{host}")
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+        except ValueError:
+            continue
+        if not _is_public_ip(ip):
+            raise ApiError(400, "blocked_host", "出于安全考虑，不允许导入本机或内网地址")
+
+
+@contextlib.asynccontextmanager
+async def _open_url_stream(url: str, *, headers: dict[str, str] | None = None, timeout: httpx.Timeout | None = None):
+    """打开 URL 流式响应：手动跟随重定向并逐跳校验地址，产出 (response, 最终 URL)。"""
+    hdrs = {"User-Agent": IMPORT_UA, "Accept": "*/*"}
+    if headers:
+        hdrs.update(headers)
+    current = url
+    client = httpx.AsyncClient(timeout=timeout or httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=30.0))
+    try:
+        for hop in range(IMPORT_MAX_REDIRECTS + 1):
+            await _validate_import_url(current)
+            try:
+                resp = await client.send(client.build_request("GET", current, headers=hdrs), stream=True)
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                raise ApiError(502, "fetch_failed", f"无法访问该链接：{type(exc).__name__}") from exc
+            location = resp.headers.get("location")
+            if resp.status_code in (301, 302, 303, 307, 308) and location:
+                await resp.aclose()
+                if hop >= IMPORT_MAX_REDIRECTS:
+                    raise ApiError(502, "too_many_redirects", "链接重定向次数过多")
+                current = urljoin(current, location.strip())
+                continue
+            if 300 <= resp.status_code < 400:
+                await resp.aclose()
+                raise ApiError(502, "fetch_failed", "链接返回了无法跟随的重定向")
+            try:
+                yield resp, current
+            finally:
+                await resp.aclose()
+            return
+    finally:
+        await client.aclose()
+
+
+async def _peek_first_chunk(chunks: AsyncIterator[bytes]) -> bytes:
+    """取出字节流的第一段非空数据（流为空时返回 b""）。"""
+    async for chunk in chunks:
+        if chunk:
+            return chunk
+    return b""
+
+
+async def _read_chunks_limited(chunks: AsyncIterator[bytes], max_bytes: int, label: str) -> bytes:
+    """读取全部字节块并限制总大小，超出上限抛 too_large。"""
+    buf = bytearray()
+    async for chunk in chunks:
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ApiError(413, "too_large", f"{label}超过大小上限")
+    return bytes(buf)
+
+
+async def _write_part_from_chunks(target_dir: Path, stem: str, chunks: AsyncIterator[bytes],
+                                  max_bytes: int, max_mb: int) -> tuple[Path, str]:
+    """把字节流写入目标目录下的 .part 文件，返回 (临时路径, sha256)；不校验内容类型。"""
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ApiError(500, "write_failed", "目标目录不可写") from exc
+    tmp = _new_part_path(target_dir, stem)
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        with open(tmp, "wb") as fh:
+            async for chunk in chunks:
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ApiError(413, "too_large", f"文件超过 {max_mb} MB 上限")
+                hasher.update(chunk)
+                fh.write(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return tmp, hasher.hexdigest()
+    except ApiError:
+        tmp.unlink(missing_ok=True)
+        raise
+    except httpx.HTTPError as exc:
+        tmp.unlink(missing_ok=True)
+        raise ApiError(502, "fetch_failed", f"下载中断：{type(exc).__name__}") from exc
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise ApiError(500, "write_failed", f"写入失败：{type(exc).__name__}") from exc
+
+
+def _decode_html_bytes(raw: bytes, content_type: str | None) -> str:
+    """按响应头 / meta 声明 / UTF-8 / GB18030 依次尝试解码 HTML 字节。"""
+    candidates: list[str] = []
+    if content_type:
+        m = re.search(r"(?i)charset=[\"']?([\w.-]+)", content_type)
+        if m:
+            candidates.append(m.group(1))
+    head = raw[:4096].decode("ascii", errors="ignore")
+    m = re.search(r"(?i)<meta[^>]+charset=[\"']?([\w.-]+)", head)
+    if m:
+        candidates.append(m.group(1))
+    for enc in candidates + ["utf-8", "gb18030"]:
+        try:
+            return raw.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+class _PageMetaParser(HTMLParser):
+    """收集网页 <head> 中的标题、引文 meta（citation_* / og:*）与 PDF 链接。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.meta: dict[str, str] = {}
+        self.authors: list[str] = []
+        self.link_pdf: str | None = None
+        self.title_parts: list[str] = []
+        self._in_title = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "title":
+            self._in_title = True
+        elif tag == "meta":
+            key = (a.get("name") or a.get("property") or a.get("itemprop") or "").strip().lower()
+            val = _norm_ws(a.get("content") or "")
+            if not key or not val:
+                return
+            if key == "citation_author":
+                self.authors.append(val)
+            elif key == "citation_authors":
+                self.authors.extend(x.strip() for x in re.split(r"[;,]", val) if x.strip())
+            elif key == "dc.creator":
+                self.authors.append(val)
+            elif key == "citation_title":
+                self.meta.setdefault("citation_title", val)
+            elif key not in self.meta:
+                self.meta[key] = val
+        elif tag == "link":
+            rel = a.get("rel", "").lower().split()
+            typ = a.get("type", "").lower().split(";")[0].strip()
+            href = a.get("href", "").strip()
+            if href and "alternate" in rel and typ in _PDF_CONTENT_TYPES and not self.link_pdf:
+                self.link_pdf = href
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+
+
+def _parse_page_meta(html_text: str, base_url: str) -> dict[str, Any]:
+    """解析网页引文元信息：判断是否为论文落地页，并提取可下载的 PDF 链接与标题/作者/DOI。"""
+    parser = _PageMetaParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        pass
+    m = parser.meta
+    title = (m.get("citation_title") or m.get("og:title") or m.get("twitter:title") or m.get("dc.title")
+             or _norm_ws("".join(parser.title_parts)) or None)
+    authors = [_norm_ws(x) for x in parser.authors if _norm_ws(x)]
+    if not authors:
+        authors = [_norm_ws(x) for x in (m.get("author") or "").split(",") if _norm_ws(x)][:20]
+    year = None
+    for key in ("citation_publication_date", "citation_date", "citation_online_date", "citation_year",
+                "dc.date", "article:published_time"):
+        ym = re.search(r"(?:19|20)\d{2}", m.get(key) or "")
+        if ym:
+            year = int(ym.group(0))
+            break
+    doi = _normalize_doi(m.get("citation_doi") or m.get("dc.identifier") or m.get("prism.doi") or "")
+    pdf_url = (m.get("citation_pdf_url") or parser.link_pdf or "").strip() or None
+    if pdf_url:
+        pdf_url = urljoin(base_url, pdf_url)
+        if not pdf_url.lower().startswith(("http://", "https://")):
+            pdf_url = None
+    is_paper = any(m.get(k) for k in ("citation_title", "citation_pdf_url", "citation_doi", "citation_arxiv_id",
+                                       "citation_author", "citation_journal_title", "citation_conference_title"))
+    published = m.get("citation_publication_date") or m.get("citation_online_date") or m.get("article:published_time")
+    return {
+        "title": title, "authors": authors, "year": year, "doi": doi, "pdf_url": pdf_url,
+        "site_name": m.get("og:site_name") or m.get("application-name") or None,
+        "description": m.get("og:description") or m.get("description") or None,
+        "published": published, "is_paper_page": is_paper,
+        "venue": m.get("citation_conference_title") or m.get("citation_journal_title") or None,
+        "arxiv_id": m.get("citation_arxiv_id") or None,
+    }
+
+
+def _title_from_disposition(value: str | None) -> str | None:
+    """从 Content-Disposition 提取文件名（去 .pdf 扩展名）作为导入标题。"""
+    if not value:
+        return None
+    m = re.search(r"(?i)filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)", value)
+    if m:
+        name = unquote(m.group(1).strip().strip('"'))
+    else:
+        m = re.search(r'(?i)filename\s*=\s*"([^"]+)"', value) or re.search(r"(?i)filename\s*=\s*([^;\s]+)", value)
+        name = unquote(m.group(1).strip()) if m else None
+    if not name:
+        return None
+    name = re.sub(r"(?i)\.pdf$", "", name.replace("\\", "/").rsplit("/", 1)[-1])
+    name = _norm_ws(name).strip(" .")
+    return name[:200] or None
+
+
+def _title_from_url(url: str) -> str | None:
+    """从 URL 路径末段推断标题（去扩展名、下划线/连字符转空格）。"""
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return None
+    seg = unquote(path.rstrip("/").rsplit("/", 1)[-1]) if path else ""
+    seg = re.sub(r"(?i)\.(?:pdf|html?)$", "", seg)
+    seg = _norm_ws(seg.replace("_", " ").replace("-", " ")).strip()
+    return seg[:200] or None
+
+
+async def _download_pdf_part(url: str, target_dir: Path, stem: str, max_bytes: int, max_mb: int,
+                             *, referer: str | None = None) -> tuple[Path, str]:
+    """下载 PDF 链接到 .part 文件并校验 %PDF- 头，返回 (临时路径, sha256)；失败抛 ApiError。"""
+    headers = {"Accept": "application/pdf,*/*;q=0.8"}
+    if referer:
+        headers["Referer"] = referer
+    async with _open_url_stream(url, headers=headers) as (resp, _final):
+        if resp.status_code in (401, 402, 403, 451):
+            raise ApiError(422, "paywalled", PAYWALL_MESSAGE)
+        if resp.status_code != 200:
+            raise ApiError(502, "pdf_unavailable", f"PDF 下载失败（HTTP {resp.status_code}）")
+        chunks = resp.aiter_bytes()
+        first = await _peek_first_chunk(chunks)
+        if first[:5] != b"%PDF-":
+            raise ApiError(422, "not_pdf", "该链接返回的不是 PDF 文件")
+
+        async def gen() -> AsyncIterator[bytes]:
+            yield first
+            async for c in chunks:
+                yield c
+
+        return await _write_part_from_chunks(target_dir, stem, gen(), max_bytes, max_mb)
+
+
+def _unique_target(dir_path: Path, filename: str, ext: str) -> Path:
+    """在目标目录中取不冲突的文件路径：已存在则依次尝试 <stem> (2)<ext>、(3)…（上限 99）。"""
+    stem = filename[:-len(ext)] if filename.lower().endswith(ext) else filename
+    target = dir_path / (stem + ext)
+    if not target.exists():
+        return target
+    for n in range(2, 100):
+        cand = dir_path / f"{stem} ({n}){ext}"
+        if not cand.exists():
+            return cand
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    cand = dir_path / f"{stem}-{stamp}{ext}"
+    k = 2
+    while cand.exists():
+        cand = dir_path / f"{stem}-{stamp}-{k}{ext}"
+        k += 1
+    return cand
+
+
+def _find_existing_by_url(root: dict[str, Any], url: str) -> dict[str, Any] | None:
+    """在根 meta 中按来源链接查找已导入条目；找到且文件仍在时返回对应的导入结果。"""
+    if root["id"] == "loose":
+        return None
+    key = _url_key(url)
+    meta = load_root_meta(root)
+    root_path = _root_path(root)
+    for rel, entry in meta.get("papers", {}).items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("source_url"), str):
+            continue
+        if _url_key(entry["source_url"]) != key:
+            continue
+        path = root_path / rel
+        if not path.is_file():
+            continue
+        rec = _find_record_by_path(root["id"], path)
+        item = rec["item"] if rec else None
+        return {"ok": True, "existing": True, "created": False, "item_id": item["id"] if item else None,
+                "item": item, "title": entry.get("title") or path.stem,
+                "kind": entry.get("kind") or "paper", "path": rel, "source_url": entry.get("source_url")}
+    return None
+
+
+async def _finalize_pdf(root: dict[str, Any], root_path: Path, target_dir: Path, filename: str, tmp: Path,
+                        digest: str, meta_update: dict[str, Any]) -> dict[str, Any]:
+    """把下载好的 .part 落到最终路径，写入 meta，并返回导入结果（同名同内容视为已存在）。"""
+    dst = target_dir / filename
+    existing = False
+    try:
+        if dst.exists():
+            if _file_sha256(dst) == digest:
+                tmp.unlink(missing_ok=True)
+                existing = True
+            else:
+                dst = _unique_pdf_target(target_dir, filename)
+        if not existing:
+            os.replace(tmp, dst)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise ApiError(500, "write_failed", f"无法写入文件：{type(exc).__name__}") from exc
+    rel = dst.relative_to(root_path).as_posix()
+    if not existing and root["id"] != "loose":
+        with _META_LOCK:
+            meta = load_root_meta(root)
+            prev = meta["papers"].get(rel) if isinstance(meta["papers"].get(rel), dict) else {}
+            entry = dict(prev)
+            entry.update({"title_override": prev.get("title_override"), "added_at": _now_iso()})
+            entry.update({k: v for k, v in meta_update.items() if v is not None})
+            meta["papers"][rel] = entry
+            save_root_meta(root, meta)
+    rec = _find_record_by_pdf(root["id"], dst)
+    item = rec["item"] if rec else None
+    return {"ok": True, "existing": existing, "created": not existing, "item_id": item["id"] if item else None,
+            "item": item, "title": meta_update.get("title") or dst.stem, "kind": "paper", "path": rel,
+            "source_url": meta_update.get("source_url")}
+
+
+async def _arxiv_lookup_by_doi(doi: str) -> tuple[str, str] | None:
+    """通过 arXiv API 按 DOI 反查 arXiv 论文，返回 (无版本号 id, 原始 id)；查不到返回 None。"""
+    url = f"{ARXIV_OA_BASE}?search_query=doi:{quote(doi, safe='/')}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
+            resp = await client.get(url, headers={"User-Agent": ARXIV_UA})
+    except httpx.HTTPError:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        root = ET.fromstring(resp.content)
+    except ET.ParseError:
+        return None
+    for entry in root.findall(f"{_ATOM_NS}entry"):
+        title = _norm_ws(entry.findtext(f"{_ATOM_NS}title") or "")
+        if not title or title.lower() == "error":
+            continue
+        id_text = (entry.findtext(f"{_ATOM_NS}id") or "").strip()
+        m = re.search(r"/abs/([^?#]+)", id_text)
+        if not m:
+            continue
+        vid = m.group(1).strip("/")
+        base = re.sub(r"v\d+$", "", vid)
+        if ARXIV_ID_RE.fullmatch(base):
+            return base, vid
+    return None
+
+
+async def _find_oa_pdf_url(doi: str, contact_email: str | None) -> str | None:
+    """按 DOI 查询开放获取 PDF 直链：OpenAlex 优先，配置了联系邮箱时再查 Unpaywall。"""
+    headers = {"User-Agent": IMPORT_UA}
+    try:
+        params = {"mailto": contact_email} if contact_email else None
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0), follow_redirects=True) as client:
+            resp = await client.get(f"{OPENALEX_BASE}/doi:{quote(doi, safe='/')}", params=params, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    cands: list[Any] = []
+                    best = data.get("best_oa_location")
+                    if isinstance(best, dict):
+                        cands.append(best.get("pdf_url"))
+                    for loc in data.get("locations") or []:
+                        if isinstance(loc, dict):
+                            cands.append(loc.get("pdf_url"))
+                    oa = data.get("open_access")
+                    if isinstance(oa, dict):
+                        cands.append(oa.get("oa_url"))
+                    for c in cands:
+                        if isinstance(c, str) and c.lower().startswith(("http://", "https://")):
+                            return c
+    except Exception:
+        pass
+    if not contact_email:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0), follow_redirects=True) as client:
+            resp = await client.get(f"{UNPAYWALL_BASE}/{quote(doi, safe='/')}",
+                                    params={"email": contact_email}, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    cands = []
+                    best = data.get("best_oa_location")
+                    if isinstance(best, dict):
+                        cands.append(best.get("url_for_pdf"))
+                    for loc in data.get("oa_locations") or []:
+                        if isinstance(loc, dict):
+                            cands.append(loc.get("url_for_pdf"))
+                    for c in cands:
+                        if isinstance(c, str) and c.lower().startswith(("http://", "https://")):
+                            return c
+    except Exception:
+        pass
+    return None
+
+
+async def _try_oa_import(cfg: dict[str, Any], imp: dict[str, Any], root: dict[str, Any], target_dir: Path,
+                         doi: str | None, *, source_url: str | None, meta: dict[str, Any]) -> dict[str, Any] | None:
+    """按 DOI 查找开放获取版本（arXiv 反查 → OpenAlex → Unpaywall）并导入；关闭或找不到返回 None。"""
+    if not imp.get("oa_lookup", True):
+        return None
+    doi_norm = _normalize_doi(doi)
+    if not doi_norm:
+        return None
+    root_path = _root_path(root)
+    max_mb = int(imp.get("max_mb") or 200)
+    max_bytes = max_mb * 1024 * 1024
+    if imp.get("arxiv_enabled") is not False:
+        found = await _arxiv_lookup_by_doi(doi_norm)
+        if found is not None:
+            try:
+                result = await _import_arxiv_paper(cfg, root, target_dir, found[0], found[1], source_url=source_url)
+            except ApiError:
+                result = None
+            if result is not None:
+                result["kind"] = "paper"
+                result["via"] = "oa_arxiv"
+                return result
+    pdf_url = await _find_oa_pdf_url(doi_norm, imp.get("contact_email"))
+    if not pdf_url:
+        return None
+    filename = sanitize_pdf_filename(meta.get("title") or "import", fallback="import", max_len=120)
+    try:
+        tmp, digest = await _download_pdf_part(pdf_url, target_dir, Path(filename).stem, max_bytes, max_mb,
+                                               referer=source_url)
+    except ApiError:
+        return None
+    return await _finalize_pdf(root, root_path, target_dir, filename, tmp, digest, {
+        "title": meta.get("title") or Path(filename).stem, "authors": meta.get("authors") or None,
+        "year": meta.get("year"), "doi": doi_norm, "source_url": source_url,
+        "imported_from": "link", "oa_url": pdf_url,
+    })
+
+
+def _extract_article_html(html_text: str, base_url: str) -> str | None:
+    """用 trafilatura 提取正文 HTML；失败时退回 lxml 的 body 内容。返回 HTML 片段或 None。"""
+    try:
+        import trafilatura
+    except ImportError:
+        trafilatura = None
+    if trafilatura is not None:
+        try:
+            frag = trafilatura.extract(
+                html_text, url=base_url, output_format="html", include_images=True, include_links=True,
+                include_tables=True, include_formatting=True, include_comments=False, favor_recall=True)
+        except Exception:
+            frag = None
+        if frag and frag.strip():
+            return frag
+    try:
+        from lxml import html as lxml_html
+        doc = lxml_html.fromstring(html_text)
+    except Exception:
+        return None
+    body = doc.find("body")
+    if body is None:
+        return None
+    for el in body.xpath(".//script|.//style|.//noscript|.//nav|.//footer|.//header|.//aside"):
+        el.drop_tree()
+    inner = "".join(lxml_html.tostring(child, encoding="unicode") for child in body)
+    return inner.strip() or None
+
+
+def _sanitize_article_fragment(fragment: str, base_url: str) -> tuple[Any, list[str]]:
+    """清理正文片段：移除危险标签与属性、绝对化链接，返回 (article 容器元素, 待内联图片 URL 列表)。"""
+    from lxml import html as lxml_html
+    text = fragment.lstrip()
+    try:
+        if re.match(r"(?i)^(?:<!doctype|<html)", text):
+            doc = lxml_html.fromstring(text)
+            body = doc.find("body")
+            container = lxml_html.Element("article", {"class": "mr-web-report"})
+            if body is not None:
+                container.text = body.text
+                for child in list(body):
+                    container.append(child)
+            else:
+                container.append(doc)
+        else:
+            container = lxml_html.fragment_fromstring(text, create_parent="article")
+            container.set("class", "mr-web-report")
+    except Exception as exc:
+        raise ApiError(422, "extract_failed", "无法解析网页正文") from exc
+    for el in list(container.iter()):
+        if not isinstance(el.tag, str):
+            continue
+        if el is container:
+            continue
+        if el.getparent() is None:
+            continue
+        tag = el.tag.lower()
+        if tag in _DROP_TAGS:
+            el.drop_tree()
+            continue
+        allowed = _ALLOWED_ATTRS.get(tag, set())
+        for attr in list(el.attrib):
+            if attr.lower() not in allowed:
+                del el.attrib[attr]
+    image_urls: list[str] = []
+    for el in list(container.iter()):
+        if not isinstance(el.tag, str) or el.getparent() is None:
+            continue
+        tag = el.tag.lower()
+        if tag == "a":
+            href = (el.get("href") or "").strip()
+            absu = urljoin(base_url, href) if href else ""
+            if absu.lower().startswith(("http://", "https://")) and not href.startswith("#"):
+                el.set("href", absu)
+                el.set("target", "_blank")
+                el.set("rel", "noopener noreferrer")
+            else:
+                el.attrib.pop("href", None)
+        elif tag == "img":
+            src = (el.get("src") or "").strip()
+            if not src or src.lower().startswith("data:"):
+                continue
+            absu = urljoin(base_url, src)
+            if absu.lower().startswith(("http://", "https://")):
+                el.set("src", absu)
+                if absu not in image_urls:
+                    image_urls.append(absu)
+            else:
+                el.drop_tree()
+    return container, image_urls
+
+
+def _sniff_image_mime(raw: bytes) -> str | None:
+    """按文件头识别常见位图格式，返回 mime；无法识别返回 None。"""
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+async def _fetch_image_bytes(url: str, referer: str) -> tuple[bytes, str]:
+    """下载单张图片并返回 (bytes, mime)；仅接受常见位图且不超过单图上限。"""
+    headers = {"Accept": "image/*,*/*;q=0.5", "Referer": referer}
+    timeout = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
+    async with _open_url_stream(url, headers=headers, timeout=timeout) as (resp, _final):
+        if resp.status_code != 200:
+            raise ApiError(502, "fetch_failed", f"图片下载失败（HTTP {resp.status_code}）")
+        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        raw = await _read_chunks_limited(resp.aiter_bytes(), IMPORT_MAX_IMAGE_BYTES, "图片")
+    mime = ctype if ctype in _IMAGE_MIMES else _sniff_image_mime(raw)
+    if mime not in _IMAGE_MIMES:
+        raise ApiError(422, "not_image", "不是支持的图片格式")
+    return raw, mime
+
+
+async def _inline_images(container: Any, image_urls: list[str], base_url: str) -> None:
+    """把正文中的远程图片下载并内联为 data URI；失败、超量或超限的图片去掉远程地址只留 alt 文本。"""
+    targets = image_urls[:IMPORT_MAX_IMAGES]
+    results: dict[str, str | None] = {}
+    budget = IMPORT_MAX_SNAPSHOT_BYTES
+    sem = asyncio.Semaphore(4)
+
+    async def fetch_one(src: str) -> None:
+        nonlocal budget
+        async with sem:
+            if budget <= 0:
+                results[src] = None
+                return
+            try:
+                data, mime = await _fetch_image_bytes(src, base_url)
+            except Exception:
+                results[src] = None
+                return
+            if len(data) > budget:
+                results[src] = None
+                return
+            budget -= len(data)
+            results[src] = f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+
+    await asyncio.gather(*(fetch_one(u) for u in targets))
+    for el in list(container.iter("img")):
+        if el.getparent() is None:
+            continue
+        data_url = results.get((el.get("src") or "").strip())
+        if data_url:
+            el.set("src", data_url)
+        else:
+            el.attrib.pop("src", None)
+            if not (el.get("alt") or "").strip():
+                el.drop_tree()
+
+
+def _compose_snapshot(title: str, body_html: str) -> str:
+    """组装单文件网页报告快照 HTML（含最小排版样式与快照标记 meta）。"""
+    safe_title = html_escape(title or "网页报告")
+    return (
+        "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n"
+        f"<meta name=\"generator\" content=\"{IMPORT_SNAPSHOT_MARKER}\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        f"<title>{safe_title}</title>\n<style>{_WEB_REPORT_STYLE}</style>\n</head>\n<body>\n"
+        f"{body_html}\n</body>\n</html>\n"
+    )
+
+
+async def _import_web_report(root: dict[str, Any], root_path: Path, target_dir: Path, page_url: str,
+                             html_text: str, meta: dict[str, Any]) -> dict[str, Any]:
+    """把普通网页抓取为单文件 HTML 快照（正文 + 内联图片）并登记为 web_report 条目。"""
+    fragment = _extract_article_html(html_text, page_url)
+    if not fragment:
+        raise ApiError(422, "extract_failed", "无法从该网页提取正文内容（可能需要登录或由脚本渲染）")
+    container, image_urls = _sanitize_article_fragment(fragment, page_url)
+    await _inline_images(container, image_urls, page_url)
+    from lxml import html as lxml_html
+    body_html = lxml_html.tostring(container, encoding="unicode", method="html")
+    title = (meta.get("title") or _title_from_url(page_url) or "网页报告").strip()[:300]
+    data = _compose_snapshot(title, body_html).encode("utf-8")
+    if len(data) > IMPORT_MAX_SNAPSHOT_BYTES:
+        raise ApiError(413, "too_large", "网页快照超过大小上限（30 MB）")
+    filename = sanitize_pdf_filename(title, fallback="web-report", max_len=120)[:-4] + ".html"
+    dst = target_dir / filename
+    if dst.exists():
+        dst = _unique_target(target_dir, filename, ".html")
+    try:
+        _atomic_write_bytes(dst, data)
+    except OSError as exc:
+        raise ApiError(500, "write_failed", f"无法写入文件：{type(exc).__name__}") from exc
+    rel = dst.relative_to(root_path).as_posix()
+    if root["id"] != "loose":
+        with _META_LOCK:
+            meta_doc = load_root_meta(root)
+            prev = meta_doc["papers"].get(rel) if isinstance(meta_doc["papers"].get(rel), dict) else {}
+            entry = dict(prev)
+            entry.update({
+                "title": title, "title_override": prev.get("title_override"), "kind": "web_report",
+                "source_url": page_url, "site_name": meta.get("site_name"),
+                "authors": meta.get("authors") or [], "published_at": meta.get("published"),
+                "added_at": _now_iso(), "imported_from": "web",
+            })
+            if meta.get("description"):
+                entry["description"] = meta["description"]
+            meta_doc["papers"][rel] = entry
+            save_root_meta(root, meta_doc)
+    rec = _find_record_by_path(root["id"], dst)
+    item = rec["item"] if rec else None
+    return {"ok": True, "existing": False, "created": True, "item_id": item["id"] if item else None,
+            "item": item, "title": title, "kind": "web_report", "path": rel, "source_url": page_url}
+
+
+async def _import_arxiv_paper(cfg: dict[str, Any], root: dict[str, Any], target_dir: Path, base_id: str,
+                              versioned_id: str, *, source_url: str | None = None) -> dict[str, Any]:
+    """导入 arXiv 论文：同根已有同编号则返回已有条目，否则拉取元数据并下载 PDF 落盘。"""
+    imp = cfg.get("import") or {}
+    root_path = _root_path(root)
+    if root["id"] != "loose":
+        meta = load_root_meta(root)
+        for rel, entry in meta.get("papers", {}).items():
+            if isinstance(entry, dict) and entry.get("arxiv_id") == base_id:
+                pdf_path = root_path / rel
+                if pdf_path.is_file():
+                    rec = _find_record_by_pdf(root["id"], pdf_path)
+                    item = rec["item"] if rec else None
+                    return {"ok": True, "existing": True, "created": False, "item_id": item["id"] if item else None,
+                            "item": item, "arxiv_id": base_id, "title": entry.get("title") or pdf_path.stem,
+                            "path": rel, "source_url": entry.get("source_url") or source_url}
+    info = await _fetch_arxiv_metadata(base_id)
+    max_mb = int(imp.get("max_mb") or 200)
+    filename = sanitize_pdf_filename(info["title"], fallback=f"arxiv-{base_id}", max_len=120)
+    tmp = await _download_arxiv_pdf(versioned_id, target_dir, Path(filename).stem, max_mb * 1024 * 1024, max_mb)
+    try:
+        dst = target_dir / filename
+        if dst.exists():
+            dst = _unique_pdf_target(target_dir, filename)
+        os.replace(tmp, dst)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise ApiError(500, "write_failed", f"无法写入文件：{type(exc).__name__}") from exc
+    rel = dst.relative_to(root_path).as_posix()
+    if root["id"] != "loose":
+        with _META_LOCK:
+            meta = load_root_meta(root)
+            prev = meta["papers"].get(rel) if isinstance(meta["papers"].get(rel), dict) else {}
+            entry = dict(prev)
+            entry.update({
+                "title": info["title"], "title_override": prev.get("title_override"),
+                "arxiv_id": base_id, "authors": info["authors"], "year": info["year"],
+                "abstract": info["abstract"], "added_at": _now_iso(), "imported_from": "arxiv",
+            })
+            if info.get("category"):
+                entry["arxiv_category"] = info["category"]
+            if source_url:
+                entry["source_url"] = source_url
+            meta["papers"][rel] = entry
+            save_root_meta(root, meta)
+    rec = _find_record_by_pdf(root["id"], dst)
+    item = rec["item"] if rec else None
+    return {"ok": True, "existing": False, "created": True, "item_id": item["id"] if item else None,
+            "item": item, "title": info["title"], "arxiv_id": base_id, "path": rel, "source_url": source_url}
+
+
+async def _handle_html_page(cfg: dict[str, Any], imp: dict[str, Any], root: dict[str, Any], root_path: Path,
+                            target_dir: Path, page_url: str, html_text: str) -> dict[str, Any]:
+    """处理 HTML 页面：论文落地页先试页面 PDF 链接与开放获取，否则抓取为网页报告快照。"""
+    existing = _find_existing_by_url(root, page_url)
+    if existing is not None:
+        return existing
+    meta = _parse_page_meta(html_text, page_url)
+    max_mb = int(imp.get("max_mb") or 200)
+    max_bytes = max_mb * 1024 * 1024
+    if meta.get("pdf_url"):
+        filename = sanitize_pdf_filename(meta.get("title") or _title_from_url(meta["pdf_url"]) or "import",
+                                         fallback="import", max_len=120)
+        pdf_err: ApiError | None = None
+        try:
+            tmp, digest = await _download_pdf_part(meta["pdf_url"], target_dir, Path(filename).stem, max_bytes,
+                                                   max_mb, referer=page_url)
+        except ApiError as exc:
+            pdf_err = exc
+        else:
+            return await _finalize_pdf(root, root_path, target_dir, filename, tmp, digest, {
+                "title": meta.get("title") or Path(filename).stem, "authors": meta.get("authors") or None,
+                "year": meta.get("year"), "doi": meta.get("doi"), "source_url": page_url,
+                "imported_from": "link", "site_name": meta.get("site_name"), "venue": meta.get("venue"),
+            })
+        oa = await _try_oa_import(cfg, imp, root, target_dir, meta.get("doi"), source_url=page_url, meta=meta)
+        if oa is not None:
+            return oa
+        if pdf_err is not None and pdf_err.code == "paywalled":
+            raise pdf_err
+        raise ApiError(422, "pdf_unavailable",
+                       f"页面上的 PDF 链接无法下载（{pdf_err.message if pdf_err else '未知原因'}）。请手动下载 PDF 后用「本地文件」导入。")
+    if meta.get("is_paper_page") or meta.get("doi"):
+        oa = await _try_oa_import(cfg, imp, root, target_dir, meta.get("doi"), source_url=page_url, meta=meta)
+        if oa is not None:
+            return oa
+        if meta.get("doi"):
+            raise ApiError(422, "paywalled", PAYWALL_MESSAGE)
+        raise ApiError(422, "pdf_unavailable", "该页面是论文页面，但未找到可下载的 PDF 链接。请手动下载 PDF 后用「本地文件」导入。")
+    return await _import_web_report(root, root_path, target_dir, page_url, html_text, meta)
 
 
 # --------------------------------------------------------------------------- models
@@ -1529,49 +2534,75 @@ async def api_import_arxiv(request: Request):
     root_id = body.get("root_id") if isinstance(body.get("root_id"), str) and body.get("root_id") else None
     dir_text = body.get("dir") if isinstance(body.get("dir"), str) else None
     root, target_dir, _rel_dir = _resolve_import_target(cfg, root_id, dir_text)
+    return await _import_arxiv_paper(cfg, root, target_dir, base_id, versioned_id)
+
+
+@app.post("/api/import/url")
+async def api_import_url(request: Request):
+    """通用链接导入：arXiv 家族 → PDF；论文落地页 → 页面 PDF / 开放获取；普通网页 → 网页报告快照。"""
+    body = await _json_body(request)
+    cfg = ensure_config()["config"]
+    imp = cfg.get("import") or {}
+    raw = body.get("input")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ApiError(400, "invalid_url", "请输入链接")
+    root_id = body.get("root_id") if isinstance(body.get("root_id"), str) and body.get("root_id") else None
+    dir_text = body.get("dir") if isinstance(body.get("dir"), str) else None
+    root, target_dir, _rel_dir = _resolve_import_target(cfg, root_id, dir_text)
     root_path = _root_path(root)
-    # 去重：同一根 meta 里已有同 arxiv_id 且 PDF 仍在 → 直接返回已有条目
-    if root["id"] != "loose":
-        meta = load_root_meta(root)
-        for rel, entry in meta.get("papers", {}).items():
-            if isinstance(entry, dict) and entry.get("arxiv_id") == base_id:
-                pdf_path = root_path / rel
-                if pdf_path.is_file():
-                    rec = _find_record_by_pdf(root["id"], pdf_path)
-                    item = rec["item"] if rec else None
-                    return {"ok": True, "existing": True, "created": False, "item_id": item["id"] if item else None,
-                            "item": item, "arxiv_id": base_id, "title": entry.get("title") or pdf_path.stem, "path": rel}
-    info = await _fetch_arxiv_metadata(base_id)
+    parsed = parse_arxiv_input(raw)
+    url: str | None = None
+    if parsed is None:
+        url = _normalize_link_input(raw)
+        parsed = parse_arxiv_input(url)
+    if parsed is not None:
+        if imp.get("arxiv_enabled") is False:
+            raise ApiError(400, "arxiv_disabled", "已关闭从 arXiv 导入（可在设置中开启）")
+        base_id, versioned_id = parsed
+        source = raw.strip() if re.match(r"(?i)^https?://", raw.strip()) else url
+        result = await _import_arxiv_paper(cfg, root, target_dir, base_id, versioned_id, source_url=source)
+        result["kind"] = "paper"
+        return result
+    assert url is not None
+    existing = _find_existing_by_url(root, url)
+    if existing is not None:
+        return existing
     max_mb = int(imp.get("max_mb") or 200)
-    filename = sanitize_pdf_filename(info["title"], fallback=f"arxiv-{base_id}", max_len=120)
-    tmp = await _download_arxiv_pdf(versioned_id, target_dir, Path(filename).stem, max_mb * 1024 * 1024, max_mb)
-    try:
-        dst = target_dir / filename
-        if dst.exists():
-            dst = _unique_pdf_target(target_dir, filename)
-        os.replace(tmp, dst)
-    except OSError as exc:
-        tmp.unlink(missing_ok=True)
-        raise ApiError(500, "write_failed", f"无法写入文件：{type(exc).__name__}") from exc
-    rel = dst.relative_to(root_path).as_posix()
-    if root["id"] != "loose":
-        with _META_LOCK:
-            meta = load_root_meta(root)
-            prev = meta["papers"].get(rel) if isinstance(meta["papers"].get(rel), dict) else {}
-            entry = dict(prev)
-            entry.update({
-                "title": info["title"], "title_override": prev.get("title_override"),
-                "arxiv_id": base_id, "authors": info["authors"], "year": info["year"],
-                "abstract": info["abstract"], "added_at": _now_iso(), "imported_from": "arxiv",
+    max_bytes = max_mb * 1024 * 1024
+    headers = {"Accept": "application/pdf,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"}
+    async with _open_url_stream(url, headers=headers) as (resp, final_url):
+        status = resp.status_code
+        if status in (401, 402, 403, 451):
+            raise ApiError(422, "paywalled", PAYWALL_MESSAGE)
+        if status == 404:
+            raise ApiError(404, "not_found", "链接返回 404（页面不存在）")
+        if status >= 400:
+            raise ApiError(502, "fetch_failed", f"链接返回 HTTP {status}")
+        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        chunks = resp.aiter_bytes()
+        first = await _peek_first_chunk(chunks)
+        looks_html = first.lstrip()[:1] == b"<"
+        if first[:5] == b"%PDF-" or (ctype in _PDF_CONTENT_TYPES and not looks_html):
+            if first[:5] != b"%PDF-":
+                raise ApiError(422, "not_pdf", "该链接返回的不是 PDF 文件")
+            title = (_title_from_disposition(resp.headers.get("content-disposition"))
+                     or _title_from_url(final_url) or "导入的 PDF")
+            filename = sanitize_pdf_filename(title, fallback="import", max_len=120)
+
+            async def pdf_chunks() -> AsyncIterator[bytes]:
+                yield first
+                async for c in chunks:
+                    yield c
+
+            tmp, digest = await _write_part_from_chunks(target_dir, Path(filename).stem, pdf_chunks(), max_bytes, max_mb)
+            return await _finalize_pdf(root, root_path, target_dir, filename, tmp, digest, {
+                "title": title, "source_url": final_url, "imported_from": "link",
             })
-            if info.get("category"):
-                entry["arxiv_category"] = info["category"]
-            meta["papers"][rel] = entry
-            save_root_meta(root, meta)
-    rec = _find_record_by_pdf(root["id"], dst)
-    item = rec["item"] if rec else None
-    return {"ok": True, "existing": False, "created": True, "item_id": item["id"] if item else None,
-            "item": item, "title": info["title"], "arxiv_id": base_id, "path": rel}
+        if ctype in _HTML_CONTENT_TYPES or looks_html:
+            raw_bytes = first + await _read_chunks_limited(chunks, IMPORT_MAX_HTML_BYTES, "网页")
+            html_text = _decode_html_bytes(raw_bytes, resp.headers.get("content-type"))
+            return await _handle_html_page(cfg, imp, root, root_path, target_dir, final_url, html_text)
+        raise ApiError(422, "unsupported_url", "链接返回的内容既不是 PDF 也不是网页")
 
 
 # --------------------------------------------------------------------------- api: config
@@ -1938,6 +2969,22 @@ def api_get_pdf(pid: str):
     if pdf is None or not pdf.is_file():
         raise HTTPException(404, "pdf not found")
     return FileResponse(str(pdf), media_type="application/pdf", filename=pdf.name)
+
+
+@app.get("/api/paper/{pid}/html")
+def api_get_paper_html(pid: str):
+    """返回网页报告快照 HTML（前端在左栏阅读视图中加载）。"""
+    rec = _resolve(pid)
+    html = rec.get("html")
+    if html is None or not html.is_file():
+        raise HTTPException(404, "html not found")
+    headers = {
+        "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; "
+                                   "base-uri 'none'; form-action 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+    }
+    return FileResponse(str(html), media_type="text/html; charset=utf-8", headers=headers)
 
 
 def _asset_base(rec: dict[str, Any]) -> Path:
@@ -2369,9 +3416,121 @@ def _ai_context_info(manifest: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+_WEB_BLOCK_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "pre", "blockquote", "figcaption", "dt", "dd",
+                   "caption", "tr", "li", "ul", "ol", "table", "div", "figure", "section", "article", "main", "body"}
+_WEB_PAGE_CHARS = 12000
+
+
+def _web_report_pages(html_path: Path) -> list[dict[str, Any]]:
+    """把网页报告快照拆成按小标题分段的伪页（[{n, text}]），供 AI 上下文使用。"""
+    try:
+        from lxml import html as lxml_html
+        doc = lxml_html.fromstring(html_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return []
+    for bad in doc.xpath("//script|//style|//noscript|//template"):
+        bad.drop_tree()
+    roots = doc.xpath("//*[contains(concat(' ', normalize-space(@class), ' '), ' mr-web-report ')]")
+    container = roots[0] if roots else (doc.find("body") if doc.find("body") is not None else doc)
+    lines: list[tuple[str, str]] = []
+
+    def walk(el: Any) -> None:
+        if not isinstance(el.tag, str):
+            return
+        tag = el.tag.lower()
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            t = _norm_ws(el.text_content())
+            if t:
+                lines.append((tag, t))
+            return
+        if tag in ("p", "pre", "blockquote", "figcaption", "dt", "dd", "caption", "tr"):
+            raw = el.text_content()
+            t = raw.rstrip() if tag == "pre" else _norm_ws(raw)
+            if t:
+                lines.append(("p", t))
+            for img in el.iter("img"):
+                alt = _norm_ws(img.get("alt") or "")
+                if alt:
+                    lines.append(("p", f"[图片] {alt}"))
+            return
+        if tag == "li":
+            has_block = any(isinstance(c.tag, str) and c.tag.lower() in _WEB_BLOCK_TAGS for c in el)
+            if has_block:
+                for c in el:
+                    walk(c)
+            else:
+                t = _norm_ws(el.text_content())
+                if t:
+                    lines.append(("li", t))
+            return
+        if tag == "img":
+            alt = _norm_ws(el.get("alt") or "")
+            if alt:
+                lines.append(("p", f"[图片] {alt}"))
+            return
+        for c in el:
+            walk(c)
+
+    walk(container)
+    pages: list[list[str]] = []
+    cur: list[str] = []
+    cur_len = 0
+    for tag, text in lines:
+        piece = f"{'#' * int(tag[1])} {text}" if tag.startswith("h") else (f"- {text}" if tag == "li" else text)
+        if cur and (tag in ("h1", "h2") or cur_len + len(piece) > _WEB_PAGE_CHARS):
+            pages.append(cur)
+            cur, cur_len = [], 0
+        cur.append(piece)
+        cur_len += len(piece) + 1
+    if cur:
+        pages.append(cur)
+    out: list[dict[str, Any]] = []
+    total = 0
+    for idx, parts in enumerate(pages):
+        text = "\n".join(parts).strip()
+        if not text:
+            continue
+        if total + len(text) > MAX_PAPER_CHARS:
+            break
+        total += len(text)
+        out.append({"n": len(out) + 1, "text": text})
+    return out
+
+
+def _ensure_web_report_ai_context(rec: dict[str, Any]) -> dict[str, Any] | None:
+    """为网页报告构建/复用 AI 上下文清单（伪页文本，无图像）；快照未变时直接复用已存清单。"""
+    item = rec["item"]
+    html = rec.get("html")
+    if html is None or not html.is_file():
+        return None
+    sig = f"{item.get('html_mtime')}:{item.get('html_size')}"
+    root = rec["root"]
+    pid = item["id"]
+    manifest = _read_ai_context(root, pid)
+    if manifest and manifest.get("sig") == sig and manifest.get("source") == "web_report":
+        return manifest
+    pages = _web_report_pages(html)
+    if not pages:
+        return None
+    data = {
+        "version": 1, "sig": sig, "source": "web_report", "page_count": len(pages), "has_text": True,
+        "chars": sum(len(p["text"]) for p in pages), "pages": pages, "figures": [], "figure_pages": [],
+        "text_hash": _sha1("\n".join(p["text"] for p in pages)), "created_at": _now_iso(),
+    }
+    path = state_file(root, _AI_CONTEXT_DIR, _ai_context_name(root, pid), for_write=True)
+    try:
+        _atomic_write_text(path, json.dumps(data, ensure_ascii=False))
+    except OSError:
+        return None
+    data["_dir"] = str(path.parent)
+    return data
+
+
 @app.get("/api/paper/{pid}/ai-context")
 def api_get_ai_context(pid: str):
     rec = _resolve(pid)
+    if rec["item"].get("has_html") and not rec["item"].get("has_pdf"):
+        return _ai_context_info(_ensure_web_report_ai_context(rec))
     return _ai_context_info(_read_ai_context(rec["root"], pid))
 
 
@@ -3211,6 +4370,8 @@ async def api_chat(req: ChatReq):
             rec = _resolve(req.paper_id)
             root = rec["root"]
             manifest = _read_ai_context(root, req.paper_id)
+            if manifest is None and rec["item"].get("has_html") and not rec["item"].get("has_pdf"):
+                manifest = _ensure_web_report_ai_context(rec)
         except Exception:
             root, manifest = None, None
 

@@ -47,7 +47,7 @@
         <kbd class="search-kbd">⌘K</kbd>
       </div>
       <div class="sidebar-actions">
-        <button id="btn-import" class="text-btn" title="导入本地 PDF 或从 arXiv 导入（也可以把 PDF 拖进窗口）">
+        <button id="btn-import" class="text-btn" title="导入本地 PDF，或粘贴 arXiv / 会议 / 期刊链接与网页（也可以把 PDF 拖进窗口）">
           <svg viewBox="0 0 24 24" class="ico"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
           <span>导入 PDF</span>
         </button>
@@ -101,7 +101,7 @@
         </button>
       </div>
       <div id="pdf-tip" class="pdf-tip hidden">
-        <span>选中文字可以高亮、截图、翻译，或让 AI 解释</span>
+        <span>选中文字可以高亮、截图、翻译，或让 AI 解释；顶栏开启「划选即译」后，选中即自动翻译</span>
         <button type="button" id="pdf-tip-close" class="pdf-tip-close">知道了</button>
       </div>
       <div id="pdf-search" class="pdf-search hidden">
@@ -121,6 +121,20 @@
       <div id="pdf-container">
         <div id="pdf-pages"></div>
         <div id="pdf-empty" class="empty-state hidden"></div>
+      </div>
+      <div id="web-viewer" class="hidden">
+        <div id="web-viewer-head" class="web-viewer-head">
+          <div class="web-viewer-meta">
+            <div id="web-viewer-title" class="web-viewer-title"></div>
+            <div class="web-viewer-sub">
+              <span id="web-viewer-site"></span>
+              <a id="web-viewer-source" class="web-viewer-source hidden" target="_blank" rel="noopener noreferrer">查看原文 ↗</a>
+              <span id="web-viewer-time"></span>
+            </div>
+          </div>
+          <span class="web-viewer-badge">网页快照</span>
+        </div>
+        <div id="web-viewer-body" class="web-viewer-body"></div>
       </div>
       <div id="crop-preview" class="crop-preview hidden">
         <img id="crop-preview-img" alt="截图预览" title="点击查看大图">
@@ -323,6 +337,16 @@
           </button>
         </div>
         <p class="onboarding-note">必填的只有文献库文件夹；模型 Key、Notion 同步都是可选增强，随时可以在「设置」里配置。</p>
+        <div class="onboarding-tip" id="onboarding-translate-tip">
+          <div class="onboarding-tip-text">
+            <div class="onboarding-tip-title">「划选即译」可自由开关</div>
+            <div class="onboarding-tip-desc">默认关闭：选中文字后点「译」按钮再翻译。开启后，划选并松开鼠标就会自动翻译；之后随时可以在顶栏的「划选即译」开关切换。</div>
+          </div>
+          <label class="onboarding-tip-toggle" title="立即开启划选即译">
+            <input type="checkbox" id="onboarding-auto-translate">
+            <span>立即开启</span>
+          </label>
+        </div>
         <div id="onboarding-msg" class="form-msg"></div>
       </div>
       <div class="modal-foot">
@@ -395,7 +419,7 @@
   <div id="import-modal" class="modal hidden">
     <div class="modal-box modal-lg">
       <div class="modal-head">
-        <span>导入 PDF</span>
+        <span>导入</span>
         <span class="spacer"></span>
         <button id="import-close" class="icon-btn sm" title="关闭">
           <svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18"/></svg>
@@ -409,7 +433,7 @@
         </div>
         <div class="imp-tabs">
           <button type="button" class="imp-tab" data-tab="local" id="import-tab-local">本地 PDF</button>
-          <button type="button" class="imp-tab" data-tab="arxiv" id="import-tab-arxiv">arXiv</button>
+          <button type="button" class="imp-tab" data-tab="link" id="import-tab-link">链接导入</button>
         </div>
         <div id="imp-pane-local" class="imp-pane">
           <div id="imp-drop" class="imp-drop" tabindex="0" role="button">
@@ -418,12 +442,12 @@
             <input id="imp-files" type="file" accept=".pdf,application/pdf" multiple class="hidden">
           </div>
         </div>
-        <div id="imp-pane-arxiv" class="imp-pane hidden">
+        <div id="imp-pane-link" class="imp-pane hidden">
           <div class="form-row">
-            <input id="imp-arxiv-input" class="input" type="text" placeholder="粘贴 arXiv 链接或编号，例如 https://arxiv.org/abs/2501.12345 或 arXiv:2501.12345" autocomplete="off" spellcheck="false">
-            <button type="button" id="imp-arxiv-go" class="text-btn primary">导入</button>
+            <input id="imp-link-input" class="input" type="text" placeholder="粘贴 arXiv / 会议 / 期刊链接、PDF 直链，或博客/技术报告网页" autocomplete="off" spellcheck="false">
+            <button type="button" id="imp-link-go" class="text-btn primary">导入</button>
           </div>
-          <div class="form-hint" id="imp-arxiv-hint">自动获取标题、作者、年份和摘要，并把 PDF 保存到上面选择的文件夹。</div>
+          <div class="form-hint" id="imp-link-hint">arXiv 链接（含 /html/、ar5iv、arXiv DOI、Hugging Face papers）与 PDF 直链会保存为 PDF；会议 / 期刊论文页会尝试自动下载 PDF 或查找开放获取版本；需要登录或订阅的付费页面会提示手动下载后改用「本地 PDF」导入；普通网页（博客 / 技术报告）会保存为可离线阅读的网页快照。</div>
         </div>
         <div id="imp-results" class="imp-results"></div>
       </div>

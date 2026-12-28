@@ -13,10 +13,17 @@
 - **冲突保护**：保存带 `base_etag`，磁盘文件被外部改动时返回 409 并弹出冲突条（载入磁盘版本 / 用我的内容覆盖）；切回窗口时若磁盘版本变了且无未保存改动会自动刷新。
 - **多色高亮与批注**：选中 PDF 文本后浮条弹出 4 个色点、AI 与「译」；点色点即高亮，点高亮出批注框（Markdown 批注、改色、删除、存入笔记）；右侧批注面板按页汇总、点击跳回。高亮坐标归一化存储，缩放、翻页、重渲染都不丢。
 - **截图摘录**：工具栏框选按钮在页面内框选区域 → 从画布抓图存为 PNG 到笔记旁 `assets/` → 预览条可插入笔记（追加 `![摘录 · 第 N 页](assets/...)`），同时进入批注面板。
-- **划词翻译**：选中 PDF 文本 →「译」按钮紧贴选区右下方浮出（或勾选「划选即译」）→ 卡片流式显示译文；相同文本命中本地 SQLite 缓存；「存入笔记」追加 `> [!QUOTE] 原文 · 第 N 页` 引用块。译文卡片可拖动，位置本次会话内记住。
+- **划词翻译**：选中 PDF 或网页快照文本 →「译」按钮紧贴选区右下方浮出 → 卡片流式显示译文；相同文本命中本地 SQLite 缓存；「存入笔记」追加 `> [!QUOTE] 原文 · 第 N 页` 引用块。译文卡片可拖动，位置本次会话内记住。
+- **划选即译（可开关）**：顶栏的「划选即译」开关默认关闭；打开后划选并松开鼠标约 0.25 秒即自动翻译（拖选过程中的中间选区不会误触发）。新手引导页有专门说明和「立即开启」勾选框，之后随时可在顶栏切换。
 - **AI 辅读**：右侧「笔记 | AI」页签。默认把论文全文连同图表页图像（多模态）发给模型精读：打开论文后在浏览器里用 pdf.js 逐页抽取文本、识别并渲染图表页（上限 12 页），生成一次性的上下文包缓存在本地，之后每轮只发问题与历史；历史完整回传（含思考过程）保持多轮连续。内置论文精读系统提示，回答标注原文页码；支持 256K 上下文窗口（可调）与 90% 自动压缩——早期对话整理成结构化摘要后旧消息仍保留可回看，也可手动「压缩上下文」并指定摘要重点。流式输出并渲染 Markdown、公式、代码块（带复制）与表格；思考过程可折叠；空状态提供 4 张意图卡片；消息带参考页码、缓存命中率与复制操作；划词点「AI」会带着选中文本提问，当前页是图表页时会自动附图。论文过大超出预算时自动切换为按页节选并提示。历史与上下文用量按论文保存在本地。
 - **PDF 全文搜索**：`⌘F` 浮动搜索框，边输边搜并统计命中数，`Enter` / `⇧Enter` 或按钮跳转定位。
-- **库管理与导入**：多根（归档库、通用文件夹库、旧版松散 PDF 目录）；上传 / 拖拽 / arXiv 导入，去重、同名冲突改名、单文件大小限制；按文件夹树或分类折叠分组；重扫、笔记绑定、导入模板。
+- **库管理与导入**：多根（归档库、通用文件夹库、旧版松散 PDF 目录）；上传 / 拖拽 / 链接导入，去重、同名冲突改名、单文件大小限制；按文件夹树或分类折叠分组；重扫、笔记绑定、导入模板。
+- **链接导入**（导入弹窗 →「链接导入」）：
+  - arXiv 家族链接（`/abs/`、`/pdf/`、`/html/` 会自动解析为该论文的 PDF、`/format/`、ar5iv、`arxiv.org/doi.org/10.48550/arXiv.<id>`、Hugging Face papers、alphaXiv、`arXiv:<id>` 或裸编号）→ 拉取元数据并保存 PDF；
+  - PDF 直链 → 直接保存 PDF；
+  - 会议（CVPR / ECCV / NeurIPS…）与期刊（IEEE / ACM / Springer…）论文落地页 → 从页面的 `citation_pdf_url` 自动下载 PDF；找不到或下载失败且启用了开放获取查询时，按 DOI 依次查询 arXiv、OpenAlex（配置了联系邮箱时再查 Unpaywall）；
+  - 需要登录或订阅的付费页面不会绕过任何付费墙，会明确提示并给出「打开原链接」「改用本地 PDF」两个操作；
+  - 普通网页（博客 / 技术报告）→ 用 trafilatura 提取正文、图片内联为 data URI，保存为单个自包含的 `<标题>.html` 快照（带 `MagicReader snapshot` 标记），在左栏「网页快照」阅读视图中离线查看，同样支持划选翻译与 AI 问答（服务端按小标题把快照拆成伪页作为 AI 上下文）。
 - **可选 Notion 同步**：仅当配置了发布脚本且笔记绑定了页面时可用；确认后以流式日志显示进度，退出码 0 后在根目录记录已同步的 etag。
 - **主题与细节**：浅色 / 深色主题；触控板和 `⌘+` / `⌘−` 缩放；`Esc` 逐层关闭浮层；窄窗口下工具栏自动收纳。
 
@@ -39,7 +46,7 @@ pip install -r requirements.txt
 python server.py
 ```
 
-打开 <http://127.0.0.1:8787/>。首次启动只有一项必填：文献库文件夹。首屏可以二选一——「选择我的论文文件夹」进入两步向导（PDF 目录 → 笔记目录），或「先看示例论文」一键把内置演示库加入文献库立刻体验。模型 Key、Notion 同步都是可选增强：未配置 Key 时 AI 页与划词翻译会给出内联引导卡，点击即可去设置；侧栏有 3 项新手清单（添加文件夹 / 配置 Key / 问第一个问题），可在「设置 → 高级 → 重播新手引导」重新打开。
+打开 <http://127.0.0.1:8787/>。首次启动只有一项必填：文献库文件夹。首屏可以二选一——「选择我的论文文件夹」进入两步向导（PDF 目录 → 笔记目录），或「先看示例论文」一键把内置演示库加入文献库立刻体验。首屏引导里专门说明了「划选即译」可自由开关，并可直接勾选「立即开启」；模型 Key、Notion 同步都是可选增强：未配置 Key 时 AI 页与划词翻译会给出内联引导卡，点击即可去设置；侧栏有 3 项新手清单（添加文件夹 / 配置 Key / 问第一个问题），可在「设置 → 高级 → 重播新手引导」重新打开。
 
 常用参数与环境变量：
 
@@ -125,8 +132,10 @@ python server.py --config-dir demo/config
 | `roots[]` | 库根列表，字段见上节；`archive` 根的 `group_by` 固定为 `category` |
 | `note_template` | 新建笔记的模板，`{title}` 会被替换为论文标题 |
 | `import.max_mb` | 单文件导入大小上限（1–2048 MB，JSON 上传走 raw binary，不依赖 `python-multipart`） |
-| `import.arxiv_enabled` | 是否显示 arXiv 导入入口 |
+| `import.arxiv_enabled` | 是否允许从 arXiv 导入（链接导入中的 arXiv 家族链接同样受此开关控制） |
 | `import.default_root_id` | 导入对话框默认目标根（必须是 `folder` 根） |
+| `import.oa_lookup` | 论文页没有可用 PDF 时，是否按 DOI 查询开放获取版本（arXiv / OpenAlex / Unpaywall，默认 `true`） |
+| `import.contact_email` | 可选联系邮箱（用于 OpenAlex polite pool 与 Unpaywall 查询，留空则不查 Unpaywall） |
 | `notion.enabled` / `notion.publish_script` | 是否启用 Notion 同步，以及外部发布脚本路径（如 `notion_publish.py publish <md> --replace <page_id>`）；不配置则相关按钮隐藏 |
 | `llm` | 可选。`base_url`、`model`、`reasoning_effort`（`""` 表示不发送该字段）；API Key 不写在这里 |
 
@@ -172,7 +181,7 @@ export LLM_API_KEY=sk-...
 - 论文、笔记、批注、AI 对话历史、翻译缓存全部保存在本机文件（`config.json` 指定的根与配置目录）。
 - API Key 保存在 `<config_dir>/llm.env`（0600）或你的环境变量中，只在后端发往你配置的模型服务。
 - 只有翻译与 AI 问答会把内容发给你配置的模型服务：翻译发送选中文本（及可选的论文标题、页码）；AI 会发送论文标题、论文全文（文本上限约 190 万字符）与图表页图像（若 `ai.send_figures` 为 true，上限 12 页）、当前选中文本以及本论文的对话历史。不需要这些功能时不要配置 Key 即可；不想发送图表图像可在「设置 → AI 上下文」关闭。
-- arXiv 导入会向 `arxiv.org` 发起查询；Notion 同步只在你确认后调用你配置的外部脚本。
+- arXiv 导入与链接导入会访问你粘贴的链接、`arxiv.org` 以及开放获取查询接口（`api.openalex.org`，配置联系邮箱时还有 `api.unpaywall.org`）；网页快照会下载正文图片并内联保存。出于安全考虑，链接导入只允许公网 http/https 地址（拒绝本机、内网与保留地址，重定向逐跳校验）。Notion 同步只在你确认后调用你配置的外部脚本。
 
 ## 接口速览
 
@@ -181,13 +190,13 @@ export LLM_API_KEY=sk-...
 | GET | `/api/health` | 服务状态、模型是否配置、Notion 是否启用、根是否存在 |
 | GET | `/api/library` | 文库条目（id、标题、根、笔记是否存在等） |
 | POST | `/api/rescan` | 重新扫描各根 |
-| POST | `/api/import/upload` / `/api/import/arxiv` | 上传 PDF / 按 arXiv id 导入 |
+| POST | `/api/import/upload` / `/api/import/arxiv` / `/api/import/url` | 上传 PDF / 按 arXiv id 导入 / 通用链接导入（arXiv、PDF 直链、论文页、网页报告） |
 | GET / PUT | `/api/config` | 读取 / 保存配置（`PUT` 可带 `create_dirs`） |
 | PUT | `/api/config/llm` / POST `/api/config/test-llm` | 保存模型配置 / 测试连通性 |
 | POST | `/api/config/validate-path` / GET `/api/fs/browse` | 路径校验 / 目录浏览 |
 | GET / PUT | `/api/paper/{pid}/note` | 读取 / 保存笔记（`{content, base_etag}`，冲突返回 409） |
 | PUT | `/api/paper/{pid}/note-binding` | 显式绑定笔记文件 |
-| GET | `/api/paper/{pid}/pdf` / `/api/paper/{pid}/asset/{rel}` | PDF 与笔记图片/资产 |
+| GET | `/api/paper/{pid}/pdf` / `/api/paper/{pid}/html` / `/api/paper/{pid}/asset/{rel}` | PDF、网页报告快照（带 CSP）与笔记图片/资产 |
 | POST / DELETE | `/api/paper/{pid}/assets` / `.../assets/{rel}` | 上传截图摘录 PNG / 删除 |
 | GET / PUT | `/api/paper/{pid}/annotations` | 高亮与批注（etag 冲突返回 409） |
 | GET / PUT | `/api/paper/{pid}/chat` | AI 对话历史（`{messages, base_etag, context?}`，冲突返回 409；`context` 为上下文用量快照） |
@@ -208,7 +217,7 @@ pip install -r requirements.txt pytest
 python -m pytest tests -q
 ```
 
-测试共 97 项（`tests/test_server.py`、`test_config_roots.py`、`test_import.py`、`test_annotations.py`、`test_assets.py`、`test_chat.py`），全部使用临时目录与本地 mock 上游（arXiv、OpenAI 兼容接口），不访问网络、不改动真实数据。代码结构与贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+测试共 115 项（`tests/test_server.py`、`test_config_roots.py`、`test_import.py`、`test_link_import.py`、`test_annotations.py`、`test_assets.py`、`test_chat.py`），全部使用临时目录与本地 mock 上游（arXiv、开放获取接口、链接导入上游、OpenAI 兼容接口），不访问网络、不改动真实数据。代码结构与贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 目录结构
 
@@ -231,7 +240,7 @@ docs/screenshots/        界面截图
 笔记就是磁盘上的 Markdown 文件（可用任何编辑器打开、可版本管理）；批注与历史对话是根目录下的 JSON 文件，纯文本、可迁移，删除应用不会丢数据。
 
 **PDF 能直接剪贴板粘贴吗？**
-导入界面支持上传和拖拽；本地 PDF 也可以直接放进库根目录后点「重新扫描」。
+导入界面支持上传、拖拽和链接导入（arXiv / 会议 / 期刊 / PDF 直链 / 博客网页）；本地 PDF 也可以直接放进库根目录后点「重新扫描」。付费墙页面不会自动下载，请先在浏览器里下载 PDF 后用「本地 PDF」导入。
 
 **AI 回答和翻译用哪个模型？**
 都可以，只要是 OpenAI 兼容的 `/chat/completions` 接口，在「设置 → 模型」里填写地址、模型名与 Key（也可以从预设快速填充），保存前可点「测试连接」。AI 会发送论文全文与图表页图像，建议使用支持长上下文与多模态的模型；如果所用模型上下文较小，可在「设置 → AI 上下文」调小上下文窗口并关闭图表页图像。
@@ -250,7 +259,7 @@ docs/screenshots/        界面截图
 
 ## English overview
 
-MagicReader is a local-first web app for reading papers: PDF on the left (pdf.js), Markdown notes on the right, stored as plain `.md` files on your disk. It supports in-place editing in the rendered note view with etag conflict detection, multi-color highlights and annotations, screenshot excerpts (saved as PNG assets), selection translation with a local cache, an AI reading assistant, full-text PDF search, PDF import (upload, drag & drop, arXiv), and optional Notion sync via a user-supplied script.
+MagicReader is a local-first web app for reading papers: PDF on the left (pdf.js), Markdown notes on the right, stored as plain `.md` files on your disk. It supports in-place editing in the rendered note view with etag conflict detection, multi-color highlights and annotations, screenshot excerpts (saved as PNG assets), selection translation with a local cache, an AI reading assistant, full-text PDF search, PDF import (upload, drag & drop, arXiv, generic links including conference/journal pages and web reports), and optional Notion sync via a user-supplied script.
 
 The AI assistant reads the full paper text together with figure-page images (multimodal), keeps full multi-turn history including reasoning, renders streaming Markdown with formulas, tables and copyable code blocks, and manages a configurable context window (256K by default) with automatic 90% compaction plus manual compaction with a focus hint. First-run onboarding only requires a library folder: pick your own folder or try the bundled demo paper, with optional inline guidance for the model API key.
 
