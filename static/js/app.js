@@ -4595,8 +4595,9 @@ function applyNoteTabVisibility() {
   }
 }
 
-function setNoteTab(tab) {
+function setNoteTab(tab, opts = {}) {
   const t = tab === 'ai' ? 'ai' : 'notes';
+  if (opts.expand !== false && document.body.classList.contains('notes-collapsed')) setNotesCollapsed(false);
   state.noteTab = t;
   localStorage.setItem('paperReader.noteTab', t);
   const pane = $('notes-pane');
@@ -4662,11 +4663,23 @@ function initResizers() {
   });
 }
 
+function setNotesCollapsed(collapsed) {
+  document.body.classList.toggle('notes-collapsed', collapsed);
+  localStorage.setItem('paperReader.notesCollapsed', collapsed ? '1' : '0');
+  if (pdfState.zoomMode === 'fit') fitWidth();
+}
+
+function toggleNotesCollapsed(force) {
+  const next = force === undefined ? !document.body.classList.contains('notes-collapsed') : !!force;
+  setNotesCollapsed(next);
+}
+
 function applySavedLayout() {
   const sw = localStorage.getItem('paperReader.sidebarW');
   if (sw) document.documentElement.style.setProperty('--sidebar-w', sw + 'px');
   const nw = localStorage.getItem('paperReader.notesW');
   if (nw) document.documentElement.style.setProperty('--notes-w', nw + 'px');
+  if (localStorage.getItem('paperReader.notesCollapsed') === '1') document.body.classList.add('notes-collapsed');
   const auto = localStorage.getItem('paperReader.autoTranslate');
   $('auto-translate').checked = auto === '1';
 }
@@ -5776,6 +5789,8 @@ function initDropImport() {
 /* ============================== events / init ============================== */
 function bindEvents() {
   $('btn-sidebar').addEventListener('click', () => document.body.classList.toggle('sidebar-collapsed'));
+  $('btn-collapse-notes').addEventListener('click', () => toggleNotesCollapsed(true));
+  $('notes-rail').addEventListener('click', () => toggleNotesCollapsed(false));
   $('search').addEventListener('input', (e) => { state.filter = e.target.value; renderSidebar(); });
   $('theme-toggle').addEventListener('click', toggleTheme);
   $('btn-settings').addEventListener('click', () => openSettings());
@@ -6264,6 +6279,11 @@ function bindEvents() {
       if (state.note.exists) toggleEdit();
       return;
     }
+    if (mod && (e.code === 'Backslash' || e.key === '\\')) {
+      e.preventDefault();
+      toggleNotesCollapsed();
+      return;
+    }
     if (mod && e.key.toLowerCase() === 's') {
       e.preventDefault();
       if (state.note.exists) saveNote();
@@ -6369,7 +6389,7 @@ function openInitialPaper() {
 async function init() {
   applySavedLayout();
   applyTheme(localStorage.getItem('paperReader.theme') || 'light');
-  setNoteTab(state.noteTab);
+  setNoteTab(state.noteTab, { expand: false });
   bindEvents();
   initResizers();
   await loadConfig();

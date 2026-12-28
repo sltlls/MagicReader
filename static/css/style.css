@@ -191,6 +191,15 @@ body.sidebar-collapsed #sidebar-resizer { display: none; }
   background: transparent; transition: background .15s;
 }
 .resizer:hover::after, .resizer.dragging::after { background: var(--accent); }
+body.notes-collapsed #notes-pane,
+body.notes-collapsed #notes-resizer { display: none; }
+.notes-rail { display: none; }
+body.notes-collapsed .notes-rail {
+  display: flex; align-items: flex-start; justify-content: center;
+  flex: 0 0 30px; width: 30px; padding: 14px 0 0; border: none; border-left: 1px solid var(--border);
+  background: var(--bg-panel); color: var(--muted); cursor: pointer; min-height: 0;
+}
+body.notes-collapsed .notes-rail:hover { color: var(--accent); background: var(--bg-hover); }
 
 /* ---------- sidebar ---------- */
 .search-wrap { padding: 10px 10px 8px; position: relative; display: flex; align-items: center; }

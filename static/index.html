@@ -196,6 +196,9 @@
           <span class="btn-label">在 Notion 打开</span>
           <svg viewBox="0 0 24 24" class="ico"><path d="M8 16L16 8M9 8h7v7"/></svg>
         </a>
+        <button id="btn-collapse-notes" class="icon-btn sm notes-collapse-btn" title="收起右侧栏 (⌘\)" aria-label="收起右侧栏">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M9 5l7 7-7 7"/></svg>
+        </button>
       </div>
       <div id="note-progress"><div id="note-progress-bar"></div></div>
       <div id="conflict-banner" class="conflict-banner hidden">
@@ -239,6 +242,10 @@
         </div>
       </div>
     </section>
+
+    <button type="button" id="notes-rail" class="notes-rail" title="展开笔记 / AI 栏 (⌘\)" aria-label="展开笔记 / AI 栏">
+      <svg viewBox="0 0 24 24" class="ico"><path d="M15 5l-7 7 7 7"/></svg>
+    </button>
   </div>
 
   <div id="sel-toolbar" class="sel-toolbar hidden">
