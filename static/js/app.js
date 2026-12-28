@@ -291,7 +291,10 @@ aiMd.renderer.rules.fence = (tokens, idx) => {
     body = escapeHtml(token.content);
   }
   const langClass = lang ? ' language-' + escapeHtml(lang) : '';
-  return `<pre><code class="hljs${langClass}">${body}</code></pre>\n`;
+  const langLabel = lang || 'text';
+  return `<div class="ai-code"><div class="ai-code-bar"><span class="ai-code-lang">${escapeHtml(langLabel)}</span>` +
+    `<button type="button" class="ai-code-copy">复制</button></div>` +
+    `<pre><code class="hljs${langClass}">${body}</code></pre></div>\n`;
 };
 const aiDefaultLinkOpen = aiMd.renderer.rules.link_open || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
 aiMd.renderer.rules.link_open = (tokens, idx, options, env, self) => {
@@ -345,7 +348,12 @@ function freshNote() {
 }
 
 function freshAiState() {
-  return { loaded: false, loading: false, loadingPid: null, loadingPromise: null, messages: [], etag: null, streaming: false, controller: null, seq: 0, pendingSelection: null, renderTimer: null, model: '', dirty: false };
+  return {
+    loaded: false, loading: false, loadingPid: null, loadingPromise: null, messages: [], etag: null,
+    streaming: false, controller: null, seq: 0, pendingSelection: null, renderTimer: null,
+    model: '', effort: null, dirty: false, context: null, lastUsage: null, notice: null,
+    compacting: false, bundleProgress: null,
+  };
 }
 
 const pdfState = {
@@ -353,6 +361,7 @@ const pdfState = {
   observer: null, token: 0, currentPage: 1, zoomMode: 'fit', zoomGen: 0, settleTimer: null,
   search: { open: false, query: '', pageTexts: null, building: null, matches: [], index: -1, token: 0, inputTimer: null },
   textCache: new Map(),
+  figureStats: new Map(),
 };
 
 /* ============================== small ui helpers ============================== */
@@ -1756,6 +1765,7 @@ function destroyPdf() {
   pdfState.pages = [];
   pdfState.numPages = 0;
   pdfState.currentPage = 1;
+  pdfState.figureStats.clear();
   $('pdf-pages').innerHTML = '';
   $('page-total').textContent = '0';
   $('page-input').value = '1';
@@ -1767,11 +1777,15 @@ function showPdfEmpty(html) {
   el.innerHTML = html;
   el.classList.remove('hidden');
   $('pdf-toolbar').classList.add('hidden');
+  const tip = $('pdf-tip');
+  if (tip) tip.classList.add('hidden');
 }
 
 async function openPdf(item) {
   destroyPdf();
   $('pdf-empty').classList.add('hidden');
+  const pdfTip = $('pdf-tip');
+  if (pdfTip) pdfTip.classList.add('hidden');
   if (!item.has_pdf) {
     showPdfEmpty('<div class="big">该来源没有 PDF</div><div class="sub">网页报告或调研报告只有笔记内容，右侧查看即可。</div>');
     return;
@@ -1800,6 +1814,7 @@ async function openPdf(item) {
     buildPageElements();
     pdfState.zoomMode = 'fit';
     fitWidth();
+    renderPdfTip();
   } catch (err) {
     if (token === pdfState.token) {
       console.error(err);
@@ -2529,6 +2544,23 @@ async function translateSelection() {
   card.classList.remove('hidden');
   $('tc-original').textContent = state.translate.original;
   $('tc-model').textContent = '';
+  if (!llmConfigured()) {
+    state.translate.streaming = false;
+    const body = $('tc-body');
+    body.className = 'tc-body error';
+    body.innerHTML = '';
+    const wrap = document.createElement('div');
+    wrap.className = 'tc-setup';
+    const p = document.createElement('div');
+    p.textContent = '还没有配置模型 API Key，划词翻译暂时不可用。';
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'text-btn primary'; btn.textContent = '去配置模型';
+    btn.addEventListener('click', () => openSettings('llm'));
+    wrap.append(p, btn);
+    body.appendChild(wrap);
+    layoutTranslateCard();
+    return;
+  }
   setTranslateBody('翻译中…', 'streaming');
   layoutTranslateCard();
 
@@ -3318,10 +3350,31 @@ function cropPreviewAnnotate() {
 }
 
 /* ============================== AI 辅读问答 ============================== */
-const AI_CONTEXT_BUDGET = 12000;
-const AI_SELECTED_LIMIT = 2000;
-const AI_QUICK_ASKS = ['核心贡献与局限', '方法要点', '与 baseline 对比'];
+const AI_CONTEXT_BUDGET = 12000;          // 回退模式（无法构建全文上下文包）时按页节选的字符预算
+const AI_SELECTED_LIMIT = 4000;
+const AI_BUNDLE_FIGURE_MAX = 12;          // 全文模式下随文本附带的图表页图像上限
+const AI_BUNDLE_SCAN_MAX = 16;            // 扫描件（几乎没有文本层）退化时渲染的页数上限
+const AI_BUNDLE_IMAGE_WIDTH = 1200;       // 图表页渲染宽度（像素）
+const AI_BUNDLE_IMAGE_QUALITY = 0.8;
+const AI_BUNDLE_CHAR_LIMIT = 1900000;     // 服务端单篇文本上限 200 万字符，留余量
+const AI_PAGE_CHAR_LIMIT = 30000;         // 单页文本截断上限
+const AI_QUICK_ASKS = [
+  { title: '总结要点', desc: '研究问题、方法、发现与结论', prompt: '请总结这篇论文的核心内容：研究问题、方法、主要发现与结论。' },
+  { title: '逐节精读', desc: '按章节顺序梳理关键内容', prompt: '请按章节顺序带我精读这篇论文，解释每一节的关键内容与论证。' },
+  { title: '贡献与局限', desc: '主要贡献、局限与存疑之处', prompt: '这篇论文的主要贡献与局限性分别是什么？' },
+  { title: '方法拆解', desc: '核心方法与关键公式逐步说明', prompt: '请拆解这篇论文的方法与关键公式，说明每一步的直觉与前提。' },
+];
 const CHAT_NOT_CONFIGURED_TEXT = '还没有配置模型 API Key：请在「设置 → 模型」中填写。';
+const AI_SETUP_DISMISSED_KEY = 'paperReader.aiSetupDismissed';
+const CHECKLIST_HIDDEN_KEY = 'paperReader.checklistHidden';
+const CHECKLIST_ASKED_KEY = 'paperReader.askedFirst';
+const PDF_TIP_SEEN_KEY = 'paperReader.tipSelect';
+const LLM_PRESETS = {
+  'kimi-code': { label: 'Kimi Code（k3.2-flash）', base_url: 'https://api.kimi.com/coding/v1', model: 'k3.2-flash', effort: 'low' },
+  openai: { label: 'OpenAI（gpt-4o-mini）', base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini', effort: '' },
+  deepseek: { label: 'DeepSeek（deepseek-chat）', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', effort: '' },
+};
+const aiBundleCache = new Map();
 const AI_STOPWORDS = new Set([
   'the', 'and', 'for', 'that', 'with', 'this', 'from', 'are', 'was', 'were', 'have', 'has', 'had', 'not', 'but',
   'you', 'your', 'can', 'will', 'would', 'should', 'could', 'what', 'which', 'who', 'whom', 'why', 'how', 'when',
@@ -3451,11 +3504,222 @@ async function buildAiContext(question, selectedText) {
   };
 }
 
+/* ---------- 论文 AI 上下文包：逐页文本 + 图表页图像（服务端缓存后拼成固定前缀） ---------- */
+function aiPdfSig(item) {
+  return item && item.has_pdf ? `${item.pdf_mtime ?? ''}:${item.pdf_size ?? ''}` : '';
+}
+
+/** 等待当前论文的 pdf.js 文档就绪；超时或切换论文返回 null。 */
+async function aiWaitPdfDoc(pid, timeoutMs = 20000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (state.current && state.current.id === pid && pdfState.doc && pdfState.numPages) return pdfState.doc;
+    if (state.current && state.current.id !== pid) return null;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return null;
+}
+
+/** 把单页渲染成 JPEG data URL（白底，控制宽度与体积，解码后不超过 2MB）。 */
+async function aiRenderPageImage(n, maxWidth = AI_BUNDLE_IMAGE_WIDTH, quality = AI_BUNDLE_IMAGE_QUALITY) {
+  const doc = pdfState.doc;
+  if (!doc) return null;
+  const page = await doc.getPage(n);
+  const base = page.getViewport({ scale: 1 });
+  const scale = Math.min(2.2, Math.max(0.6, maxWidth / Math.max(1, base.width)));
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.ceil(viewport.width));
+  canvas.height = Math.max(1, Math.ceil(viewport.height));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  let q = quality;
+  let url = canvas.toDataURL('image/jpeg', q);
+  while (url.length > 2600000 && q > 0.45) { q -= 0.1; url = canvas.toDataURL('image/jpeg', q); }
+  if (url.length > 2800000) return null;
+  return url;
+}
+
+/** 分析单页内容算子与图注，判断是否为图表页。 */
+async function aiPageFigureStats(n, text = '') {
+  const doc = pdfState.doc;
+  if (!doc) return null;
+  try {
+    const page = await doc.getPage(n);
+    const ops = await page.getOperatorList();
+    const fn = ops.fnArray || [];
+    const args = ops.argsArray || [];
+    const OPS = (typeof pdfjsLib !== 'undefined' && pdfjsLib.OPS) || {};
+    const imageOps = new Set([OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject,
+      OPS.paintJpegXObject, OPS.paintImageXObjectRepeat].filter((v) => v !== undefined));
+    let images = 0;
+    let bigImages = 0;
+    let paths = 0;
+    for (let i = 0; i < fn.length; i++) {
+      const f = fn[i];
+      if (f === OPS.constructPath) { paths++; continue; }
+      if (!imageOps.has(f)) continue;
+      images++;
+      const a = args[i] || [];
+      const first = a[0];
+      let w = 0;
+      let h = 0;
+      if (first && typeof first === 'object' && (first.width || first.height)) {
+        w = first.width || 0;
+        h = first.height || 0;
+      } else if (typeof a[1] === 'number' && typeof a[2] === 'number') {
+        w = a[1];
+        h = a[2];
+      }
+      if (w * h >= 70000 && w >= 180 && h >= 150) bigImages++;
+    }
+    const caption = /(?:^|\n)\s*(?:figure|fig\.?|table|图|表)\s*\d+/i.test(text || '');
+    const figure = bigImages >= 1 || images >= 3 || paths >= 180 || (caption && (images >= 1 || paths >= 80));
+    const score = bigImages * 4 + Math.min(images, 6) + Math.min(paths, 500) / 80 + (caption ? 2 : 0);
+    return { figure, score };
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 当前阅读页是否像图表页（结果按文档缓存）。 */
+async function aiPageLooksLikeFigure(n) {
+  if (pdfState.figureStats.has(n)) return !!pdfState.figureStats.get(n).figure;
+  const text = await aiPageText(n);
+  const stn = await aiPageFigureStats(n, text);
+  if (stn) pdfState.figureStats.set(n, stn);
+  return !!(stn && stn.figure);
+}
+
+/**
+ * 确保当前论文的 AI 上下文包已上传到服务端（逐页文本 + 图表页图像）。
+ * 服务端已有同一 PDF 签名的上下文包时直接复用。失败返回 null（调用方回退到旧版按页节选）。
+ */
+async function aiEnsureBundle(item, onProgress) {
+  const pid = item && item.id;
+  if (!pid) return null;
+  const sig = aiPdfSig(item);
+  if (!sig) return null;
+  const cached = aiBundleCache.get(pid);
+  if (cached && cached.sig === sig) {
+    if (cached.info) return cached.info;
+    if (cached.promise) return cached.promise;
+  }
+  const entry = { sig, info: null, promise: null };
+  aiBundleCache.set(pid, entry);
+  const report = (done, total, phase) => { if (typeof onProgress === 'function') onProgress(done, total, phase); };
+  entry.promise = (async () => {
+    try {
+      const res = await fetch(`/api/paper/${encodeURIComponent(pid)}/ai-context`);
+      if (res.ok) {
+        const info = await res.json().catch(() => null);
+        if (info && info.ready && info.sig === sig) {
+          entry.info = info;
+          return info;
+        }
+      }
+      const doc = await aiWaitPdfDoc(pid);
+      if (!doc) throw new Error('PDF 尚未就绪');
+      const total = doc.numPages;
+      const pages = [];
+      const texts = [];
+      let chars = 0;
+      for (let n = 1; n <= total; n++) {
+        report(n, total, 'text');
+        if (!state.current || state.current.id !== pid) throw new Error('已切换论文');
+        let text = await aiPageText(n);
+        if (text.length > AI_PAGE_CHAR_LIMIT) text = text.slice(0, AI_PAGE_CHAR_LIMIT);
+        if (chars + text.length > AI_BUNDLE_CHAR_LIMIT) text = '';
+        chars += text.length;
+        texts.push(text);
+        pages.push({ n, text });
+      }
+      const textPages = texts.filter((t) => t.trim().length >= 20).length;
+      const scanned = textPages < Math.max(1, Math.ceil(total * 0.3));
+      const figSet = new Set();
+      if (scanned) {
+        for (let n = 1; n <= Math.min(total, AI_BUNDLE_SCAN_MAX); n++) figSet.add(n);
+      } else {
+        const candidates = [];
+        const detectStart = Date.now();
+        for (let n = 1; n <= total; n++) {
+          if (Date.now() - detectStart > 15000) break;
+          if (!texts[n - 1]) continue;
+          const stn = await aiPageFigureStats(n, texts[n - 1]);
+          if (stn) pdfState.figureStats.set(n, stn);
+          if (stn && stn.figure) candidates.push({ n, score: stn.score });
+          if (n % 5 === 0) report(n, total, 'detect');
+        }
+        candidates.sort((a, b) => b.score - a.score || a.n - b.n);
+        for (const c of candidates.slice(0, AI_BUNDLE_FIGURE_MAX)) figSet.add(c.n);
+      }
+      const figPages = [...figSet].sort((a, b) => a - b);
+      const figures = [];
+      for (let i = 0; i < figPages.length; i++) {
+        const n = figPages[i];
+        report(i + 1, figPages.length, 'render');
+        if (!state.current || state.current.id !== pid) throw new Error('已切换论文');
+        try {
+          const dataUrl = await aiRenderPageImage(n);
+          if (dataUrl) figures.push({ n, data_url: dataUrl });
+        } catch (e) { /* 单页渲染失败跳过 */ }
+      }
+      report(figPages.length, figPages.length, 'upload');
+      let putRes = await fetch(`/api/paper/${encodeURIComponent(pid)}/ai-context`, {
+        method: 'POST', headers: HDR_JSON, body: JSON.stringify({ sig, page_count: total, pages, figures }),
+      });
+      if (putRes.status === 413 && figures.length > 1) {
+        const half = figures.slice(0, Math.floor(figures.length / 2));
+        putRes = await fetch(`/api/paper/${encodeURIComponent(pid)}/ai-context`, {
+          method: 'POST', headers: HDR_JSON, body: JSON.stringify({ sig, page_count: total, pages, figures: half }),
+        });
+      }
+      if (!putRes.ok) {
+        const j = await putRes.json().catch(() => ({}));
+        throw new Error(j.message || `HTTP ${putRes.status}`);
+      }
+      const info = await putRes.json();
+      entry.info = info;
+      return info;
+    } catch (e) {
+      if (aiBundleCache.get(pid) === entry) aiBundleCache.delete(pid);
+      throw e;
+    }
+  })();
+  return entry.promise;
+}
+
+/** 把上下文包构建进度写进输入框提示与状态。 */
+function aiBundleProgressText(p) {
+  if (!p) return '';
+  const phase = p.phase;
+  if (phase === 'text') return p.total ? `正在通读论文全文… ${p.done}/${p.total} 页` : '正在通读论文全文…';
+  if (phase === 'detect') return `正在定位图表页… ${p.done}/${p.total} 页`;
+  if (phase === 'render') return `正在渲染图表页… ${p.done}/${p.total}`;
+  if (phase === 'upload') return '正在整理论文上下文…';
+  return '';
+}
+
 function aiCleanForSave(messages) {
   return messages.slice(-200).map((m) => {
     const out = { role: m.role, content: m.content || '', ts: m.ts || nowLocalIso() };
-    if (m.role === 'assistant' && Array.isArray(m.pages) && m.pages.length) out.pages = m.pages;
-    if (m.role === 'user' && m.selected_text) out.selected_text = String(m.selected_text).slice(0, 4000);
+    if (m.role === 'compaction') {
+      if (m.meta && typeof m.meta === 'object') out.meta = m.meta;
+      return out;
+    }
+    if (m.role === 'assistant') {
+      if (Array.isArray(m.pages) && m.pages.length) out.pages = m.pages;
+      if (m.reasoning) out.reasoning = String(m.reasoning).slice(0, 100000);
+      if (m.usage) out.usage = m.usage;
+      if (m.model) out.model = String(m.model).slice(0, 120);
+      if (typeof m.effort === 'string' && m.effort) out.effort = m.effort.slice(0, 40);
+    }
+    if (m.role === 'user') {
+      if (m.selected_text) out.selected_text = String(m.selected_text).slice(0, 4000);
+      if (Array.isArray(m.extra_images) && m.extra_images.length) out.extra_images = m.extra_images.slice(0, 4);
+    }
     return out;
   });
 }
@@ -3511,9 +3775,12 @@ async function loadAiHistory(item) {
       if (seq !== st.seq || !state.current || state.current.id !== pid) return;
       st.messages = Array.isArray(data.messages) ? data.messages : [];
       st.etag = data.etag ?? null;
+      st.context = data.context || null;
+      st.lastUsage = aiLastUsage(st.messages);
       st.loaded = true;
       st.dirty = false;
       renderAiMessages();
+      if (item.has_pdf) aiEnsureBundle(item).catch(() => {});
     } catch (e) {
       if (state.current && state.current.id === pid) toast('读取对话记录失败');
     } finally {
@@ -3539,39 +3806,145 @@ function autosizeAiInput() {
   el.style.height = Math.min(140, Math.max(36, el.scrollHeight)) + 'px';
 }
 
+function aiFmtTokens(n) {
+  const v = Number(n) || 0;
+  if (v >= 100000) return Math.round(v / 1000) + 'k';
+  if (v >= 1000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(Math.round(v));
+}
+
+function aiLastUsage(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m && m.role === 'assistant' && m.usage && typeof m.usage === 'object') return m.usage;
+  }
+  return null;
+}
+
+function renderAiBanner() {
+  const el = $('ai-banner');
+  if (!el) return;
+  const n = state.ai.notice;
+  if (!n || !n.message) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  el.className = 'ai-banner' + (n.level === 'warn' ? ' warn' : '');
+  el.innerHTML = '';
+  const span = document.createElement('span');
+  span.textContent = n.message;
+  const x = document.createElement('button');
+  x.type = 'button'; x.className = 'ai-banner-close'; x.title = '关闭'; x.setAttribute('aria-label', '关闭提示');
+  x.textContent = '×';
+  x.addEventListener('click', () => { state.ai.notice = null; renderAiBanner(); });
+  el.append(span, x);
+}
+
 function updateAiToolbar() {
   const st = state.ai;
+  const eff = (state.configInfo && state.configInfo.effective_llm) || {};
   const modelEl = $('ai-model');
   if (modelEl) {
-    const model = st.model || (state.configInfo && state.configInfo.effective_llm && state.configInfo.effective_llm.model) || '';
-    modelEl.textContent = model ? '模型 · ' + model : '';
+    const model = st.model || eff.model || '';
+    const effort = st.effort != null ? st.effort : (eff.reasoning_effort || '');
+    const label = [model, effort].filter(Boolean).join(' · ');
+    modelEl.textContent = label;
+    modelEl.title = label ? '当前模型' + (eff.base_url ? '：' + eff.base_url : '') : '';
+  }
+  const ctxEl = $('ai-ctx');
+  if (ctxEl) {
+    const ctx = st.context;
+    if (ctx && ctx.context_window) {
+      ctxEl.classList.remove('hidden');
+      const pct = Math.max(0, Number(ctx.context_percent) || 0);
+      ctxEl.textContent = '上下文 ' + (pct >= 10 ? Math.round(pct) : pct.toFixed(1)) + '%';
+      const parts = [`已用约 ${aiFmtTokens(ctx.context_tokens)} / ${aiFmtTokens(ctx.context_window)} tokens` +
+        (ctx.source === 'usage' ? '（上一轮真实用量）' : '（本地估算）')];
+      if (ctx.auto_compact_at) parts.push(`达到 ${Math.round(ctx.auto_compact_at * 100 / ctx.context_window)}% 自动压缩`);
+      const lu = st.lastUsage;
+      if (lu && lu.prompt_tokens && typeof lu.cached_tokens === 'number' && lu.cached_tokens > 0) {
+        parts.push(`上次缓存命中 ${Math.round(lu.cached_tokens * 100 / lu.prompt_tokens)}%`);
+      }
+      ctxEl.title = parts.join(' · ');
+      ctxEl.className = 'ai-ctx' + (ctx.auto_compact_at && ctx.context_tokens >= ctx.auto_compact_at
+        ? ' hot' : (pct >= 70 ? ' warm' : ''));
+    } else {
+      ctxEl.classList.add('hidden');
+      ctxEl.textContent = '';
+    }
+  }
+  const compactBtn = $('ai-compact');
+  if (compactBtn) {
+    compactBtn.classList.toggle('hidden', st.messages.length < 2 || st.streaming);
+    compactBtn.disabled = !!st.compacting;
+    compactBtn.textContent = st.compacting ? '压缩中…' : '压缩上下文';
   }
   const clearBtn = $('ai-clear');
-  if (clearBtn) clearBtn.classList.toggle('hidden', !st.messages.length || st.streaming);
+  if (clearBtn) clearBtn.classList.toggle('hidden', !st.messages.length || st.streaming || st.compacting);
+  const hint = $('ai-hint');
+  if (hint) {
+    if (st.bundleProgress) hint.textContent = aiBundleProgressText(st.bundleProgress);
+    else if (st.compacting) hint.textContent = '正在整理上下文…';
+    else if (st.streaming) hint.textContent = '正在生成回答…';
+    else hint.textContent = '基于论文全文与图表页回答';
+  }
   const notice = $('ai-notice');
   if (notice) {
-    const configured = state.health ? !!state.health.llm_configured
-      : (state.configInfo ? !!state.configInfo.llm_key_configured : true);
-    if (configured) {
+    const configured = llmConfigured();
+    const dismissed = localStorage.getItem(AI_SETUP_DISMISSED_KEY) === '1';
+    if (configured || dismissed) {
       notice.classList.add('hidden');
+      notice.classList.remove('ai-setup-wrap');
       notice.innerHTML = '';
     } else if (!notice.firstChild) {
       notice.classList.remove('hidden');
-      const span = document.createElement('span');
-      span.textContent = CHAT_NOT_CONFIGURED_TEXT + ' ';
-      const btn = document.createElement('button');
-      btn.type = 'button'; btn.className = 'text-btn'; btn.textContent = '打开设置';
-      btn.addEventListener('click', () => openSettings('llm'));
-      notice.append(span, btn);
+      notice.classList.add('ai-setup-wrap');
+      notice.innerHTML = `<div class="ai-setup-card">
+        <div class="ai-setup-title">配置模型，解锁 AI 精读与划词翻译</div>
+        <div class="ai-setup-desc">填写 OpenAI 兼容接口的 Base URL、模型名与 API Key 即可使用，Key 只保存在本机；翻译与 AI 问答共用这份配置。</div>
+        <div class="ai-setup-actions">
+          <button type="button" class="text-btn primary" data-action="ai-setup-config">去配置模型</button>
+          <button type="button" class="text-btn ghost" data-action="ai-setup-later">暂不配置</button>
+        </div>
+      </div>`;
+      const cfgBtn = notice.querySelector('[data-action="ai-setup-config"]');
+      if (cfgBtn) cfgBtn.addEventListener('click', () => openSettings('llm'));
+      const laterBtn = notice.querySelector('[data-action="ai-setup-later"]');
+      if (laterBtn) laterBtn.addEventListener('click', () => {
+        localStorage.setItem(AI_SETUP_DISMISSED_KEY, '1');
+        updateAiToolbar();
+      });
     } else {
       notice.classList.remove('hidden');
     }
   }
 }
 
+/** 当前是否已配置模型 Key（优先用 /api/health 的结果，其次用配置接口）。 */
+function llmConfigured() {
+  if (state.health) return !!state.health.llm_configured;
+  if (state.configInfo) return !!state.configInfo.llm_key_configured;
+  return true;
+}
+
 function renderAiAssistantBubble(bubble, msg) {
   bubble.innerHTML = '';
   bubble.classList.toggle('ai-streaming', !!msg.streaming);
+  if (msg.reasoning) {
+    const det = document.createElement('details');
+    det.className = 'ai-reasoning';
+    if (msg._reasonOpen) det.open = true;
+    const sum = document.createElement('summary');
+    const thinking = !!msg.streaming && !msg.content;
+    sum.textContent = (thinking ? '正在思考…' : '思考过程') + ' · ' + msg.reasoning.length + ' 字';
+    det.addEventListener('toggle', () => { msg._reasonOpen = det.open; });
+    const rbody = document.createElement('div');
+    rbody.className = 'ai-reasoning-body';
+    rbody.textContent = msg.reasoning;
+    det.append(sum, rbody);
+    bubble.appendChild(det);
+  }
   const content = msg.content || '';
   if (content) {
     const mdEl = document.createElement('div');
@@ -3600,7 +3973,47 @@ function renderAiAssistantBubble(bubble, msg) {
   }
 }
 
+function buildAiCompactionEl(msg, idx) {
+  const wrap = document.createElement('div');
+  wrap.className = 'ai-compaction';
+  wrap.dataset.idx = String(idx);
+  const meta = msg.meta || {};
+  const head = document.createElement('button');
+  head.type = 'button';
+  head.className = 'ai-compaction-head';
+  head.title = '点击展开或收起摘要';
+  const label = document.createElement('span');
+  label.className = 'ai-compaction-label';
+  const kind = meta.reason === 'manual' ? '已手动压缩早期对话' : '已自动压缩早期对话';
+  const counts = meta.summarized ? `（${meta.summarized} 条 → 摘要${meta.kept ? '，保留最近 ' + meta.kept + ' 条' : ''}）` : '';
+  label.textContent = kind + counts;
+  const lineL = document.createElement('span');
+  lineL.className = 'ai-compaction-line';
+  const lineR = document.createElement('span');
+  lineR.className = 'ai-compaction-line';
+  head.append(lineL, label, lineR);
+  const body = document.createElement('div');
+  body.className = 'ai-compaction-body hidden';
+  const mdEl = document.createElement('div');
+  mdEl.className = 'ai-md';
+  mdEl.innerHTML = aiMd.render(msg.content || '');
+  body.appendChild(mdEl);
+  if (meta.focus) {
+    const f = document.createElement('div');
+    f.className = 'ai-compaction-focus';
+    f.textContent = '摘要重点：' + meta.focus;
+    body.appendChild(f);
+  }
+  head.addEventListener('click', () => {
+    const open = body.classList.toggle('hidden') === false;
+    wrap.classList.toggle('open', open);
+  });
+  wrap.append(head, body);
+  return wrap;
+}
+
 function buildAiMessageEl(msg, idx) {
+  if (msg.role === 'compaction') return buildAiCompactionEl(msg, idx);
   const wrap = document.createElement('div');
   wrap.className = 'ai-msg ' + (msg.role === 'user' ? 'ai-msg-user' : 'ai-msg-assistant');
   wrap.dataset.idx = String(idx);
@@ -3614,19 +4027,49 @@ function buildAiMessageEl(msg, idx) {
       q.textContent = msg.selected_text;
       bubble.appendChild(q);
     }
+    if (Array.isArray(msg.extra_images) && msg.extra_images.length) {
+      const tag = document.createElement('div');
+      tag.className = 'ai-extra-tag';
+      tag.textContent = '附图：第 ' + msg.extra_images.map((x) => x.page).join('、') + ' 页';
+      bubble.appendChild(tag);
+    }
     const body = document.createElement('div');
     body.className = 'ai-text';
     body.textContent = msg.content || '';
     bubble.appendChild(body);
-  } else {
-    renderAiAssistantBubble(bubble, msg);
-    if (Array.isArray(msg.pages) && msg.pages.length) {
-      const meta = document.createElement('div');
-      meta.className = 'ai-msg-meta';
-      meta.textContent = '参考：第 ' + msg.pages.join('、') + ' 页';
-      wrap.appendChild(meta);
-    }
+    return wrap;
   }
+  renderAiAssistantBubble(bubble, msg);
+  const meta = document.createElement('div');
+  meta.className = 'ai-msg-meta';
+  if (Array.isArray(msg.pages) && msg.pages.length) {
+    const ref = document.createElement('span');
+    ref.className = 'ai-ref';
+    ref.textContent = '参考：第 ' + msg.pages.join('、') + ' 页';
+    meta.appendChild(ref);
+  }
+  if (msg.usage && msg.usage.prompt_tokens && typeof msg.usage.cached_tokens === 'number' && msg.usage.cached_tokens > 0) {
+    const u = document.createElement('span');
+    u.className = 'ai-usage';
+    u.textContent = `缓存命中 ${Math.round(msg.usage.cached_tokens * 100 / msg.usage.prompt_tokens)}%`;
+    meta.appendChild(u);
+  }
+  if (msg.content) {
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'text-btn ghost ai-copy';
+    copy.textContent = '复制';
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(msg.content || '');
+        toast('已复制回答');
+      } catch (e) {
+        toast('复制失败');
+      }
+    });
+    meta.appendChild(copy);
+  }
+  if (meta.childNodes.length) wrap.appendChild(meta);
   return wrap;
 }
 
@@ -3635,16 +4078,24 @@ function renderAiEmpty(box) {
   empty.className = 'ai-empty';
   const title = document.createElement('div');
   title.className = 'ai-empty-title';
-  title.textContent = '基于这篇论文的全文问答';
+  title.textContent = '精读这篇论文';
   const sub = document.createElement('div');
-  sub.textContent = '基于这篇论文的全文问答：会引用原文页码，答不出的会直说。';
+  sub.className = 'ai-empty-sub';
+  sub.textContent = 'AI 会通读全文与图表页，回答标注原文页码；论文没写的会直说。';
   const quick = document.createElement('div');
   quick.className = 'ai-quick';
-  for (const q of AI_QUICK_ASKS) {
+  for (const item of AI_QUICK_ASKS) {
     const b = document.createElement('button');
     b.type = 'button';
-    b.textContent = q;
-    b.addEventListener('click', () => sendAiQuestion(q));
+    b.className = 'ai-quick-card';
+    const t = document.createElement('span');
+    t.className = 'ai-quick-title';
+    t.textContent = item.title;
+    const d = document.createElement('span');
+    d.className = 'ai-quick-desc';
+    d.textContent = item.desc;
+    b.append(t, d);
+    b.addEventListener('click', () => sendAiQuestion(item.prompt));
     quick.appendChild(b);
   }
   empty.append(title, sub, quick);
@@ -3655,13 +4106,21 @@ function renderAiMessages() {
   const box = $('ai-messages');
   if (!box) return;
   box.innerHTML = '';
-  const msgs = state.ai.messages;
+  const st = state.ai;
+  const msgs = st.messages;
   if (!msgs.length) {
     renderAiEmpty(box);
   } else {
     msgs.forEach((msg, idx) => box.appendChild(buildAiMessageEl(msg, idx)));
   }
+  if (st.compacting) {
+    const c = document.createElement('div');
+    c.className = 'ai-compacting';
+    c.textContent = '正在整理上下文…';
+    box.appendChild(c);
+  }
   updateAiToolbar();
+  renderAiBanner();
   box.scrollTop = box.scrollHeight;
 }
 
@@ -3680,23 +4139,80 @@ function scheduleAiStreamRender() {
   }, 80);
 }
 
+/** 自己构造一轮回答的前缀信息：论文全文上下文包 + 当前页图表附图。 */
+async function aiPrepareRequest(item, q, selectedText, assistant, ctxRef) {
+  const pid = item.id;
+  let bundle = null;
+  try {
+    state.ai.bundleProgress = { phase: 'text', done: 0, total: 0 };
+    updateAiToolbar();
+    bundle = await aiEnsureBundle(item, (done, total, phase) => {
+      if (state.current && state.current.id === pid) {
+        state.ai.bundleProgress = { phase, done, total };
+        updateAiToolbar();
+        if (assistant && assistant.streaming && phase === 'text') scheduleAiStreamRender();
+      }
+    });
+  } catch (e) {
+    bundle = null;
+  } finally {
+    if (state.current && state.current.id === pid) {
+      state.ai.bundleProgress = null;
+      updateAiToolbar();
+    }
+  }
+  if (state.current && state.current.id === pid) {
+    await aiPrepareExtraImage(pid, bundle, ctxRef);
+  }
+  if (bundle) return { context: '', bundle };
+  const ctx = await buildAiContext(q, selectedText);
+  ctxRef.hasText = ctx.hasText;
+  ctxRef.context = ctx.context;
+  return { context: ctx.context, bundle: null };
+}
+
+/** 当前阅读页是图表页且不在全文前缀里时，把它作为附图上传并挂到本轮问题。 */
+async function aiPrepareExtraImage(pid, bundle, ctxRef) {
+  ctxRef.extraImages = [];
+  if (!bundle || !bundle.ready || bundle.has_text === false) return;
+  if (!pdfState.doc || !pdfState.numPages) return;
+  const cur = Number(pdfState.currentPage) || 0;
+  if (!(cur >= 1 && cur <= pdfState.numPages)) return;
+  const figs = new Set(bundle.figure_pages || []);
+  if (figs.has(cur)) return;
+  try {
+    if (!(await aiPageLooksLikeFigure(cur))) return;
+    const dataUrl = await aiRenderPageImage(cur);
+    if (!dataUrl) return;
+    const r = await fetch(`/api/paper/${encodeURIComponent(pid)}/ai-image`, {
+      method: 'POST', headers: HDR_JSON, body: JSON.stringify({ page: cur, data_url: dataUrl }),
+    });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (j && j.id) ctxRef.extraImages.push({ page: cur, id: j.id });
+  } catch (e) { /* 附图失败不影响提问 */ }
+}
+
 async function sendAiQuestion(question, opts = {}) {
   const item = state.current;
   const q = String(question || '').trim();
   if (!item) { toast('请先打开一篇论文'); return; }
   if (!q) return;
   if (state.ai.streaming) { toast('回答还在生成中，请稍候或先点「停止」'); return; }
+  if (state.ai.compacting) { toast('正在整理上下文，请稍候'); return; }
+  markFirstAskDone();
   if (!state.ai.loaded) await loadAiHistory(item);
   if (!state.current || state.current.id !== item.id) return;
   const st = state.ai;
-  const selectedText = String(opts.selectedText || '').trim();
-  const historyForRequest = st.messages.slice(-12).map((m) => ({ role: m.role, content: m.content || '' }));
+  const pid = item.id;
+  const selectedText = String(opts.selectedText || '').trim().slice(0, AI_SELECTED_LIMIT);
+  const historyForRequest = aiCleanForSave(st.messages);
   const userMsg = { role: 'user', content: q, ts: nowLocalIso() };
-  if (selectedText) userMsg.selected_text = selectedText.slice(0, 4000);
+  if (selectedText) userMsg.selected_text = selectedText;
   const assistant = { role: 'assistant', content: '', ts: nowLocalIso(), pages: [], streaming: true, status: '正在阅读论文…' };
   st.messages.push(userMsg, assistant);
   st.dirty = true;
-  const pid = item.id;
+  st.notice = null;
   const seq = ++st.seq;
   const controller = new AbortController();
   st.controller = controller;
@@ -3704,17 +4220,24 @@ async function sendAiQuestion(question, opts = {}) {
   renderAiMessages();
 
   try {
-    const ctx = await buildAiContext(q, selectedText);
+    const ctxRef = { context: '', hasText: true, extraImages: [] };
+    const prepared = await aiPrepareRequest(item, q, selectedText, assistant, ctxRef);
     if (seq !== st.seq || !state.current || state.current.id !== pid) return;
-    if (!ctx.hasText) assistant.status = '未能从 PDF 提取文本，回答可能仅基于问题本身';
+    // 每次请求携带「上一轮」为基准的历史；新问题通过 question 字段单独发送
+    const extraImages = (ctxRef.extraImages || []).slice(0, 4);
+    if (extraImages.length) userMsg.extra_images = extraImages;
+    if (!prepared.bundle && ctxRef.hasText === false) assistant.status = '未能从 PDF 提取文本，回答可能仅基于问题本身';
+    else assistant.status = '正在思考…';
     scheduleAiStreamRender();
+    const curPage = pdfState.numPages ? Math.min(pdfState.numPages, Math.max(1, pdfState.currentPage || 1)) : null;
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: HDR_JSON,
       signal: controller.signal,
       body: JSON.stringify({
         paper_id: pid, title: displayTitle(item) || item.title || '', question: q,
-        context: ctx.context, selected_text: selectedText, history: historyForRequest,
+        context: prepared.context, selected_text: selectedText, history: historyForRequest,
+        current_page: curPage, extra_images: extraImages,
       }),
     });
     if (!res.ok) {
@@ -3743,9 +4266,38 @@ async function sendAiQuestion(question, opts = {}) {
           let obj;
           try { obj = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
           if (obj.type === 'meta') {
-            if (obj.model) { st.model = obj.model; updateAiToolbar(); }
-            if (Array.isArray(obj.pages) && obj.pages.length) assistant.pages = obj.pages.slice();
-            if (typeof obj.context_chars === 'number' && obj.context_chars === 0) assistant.status = '未能从 PDF 提取文本，回答可能仅基于问题本身';
+            if (obj.model) st.model = obj.model;
+            if (typeof obj.reasoning_effort === 'string') st.effort = obj.reasoning_effort;
+            if (typeof obj.context_window === 'number') {
+              st.context = {
+                context_window: obj.context_window, auto_compact_at: obj.auto_compact_at,
+                context_tokens: obj.context_tokens, context_percent: obj.context_percent, source: 'estimate',
+              };
+            }
+            if (obj.will_compact) assistant.status = '上下文已满，正在整理早期对话…';
+            if (obj.cache_reset) toast('模型或思考强度已变更，将重建对话缓存');
+            updateAiToolbar();
+            scheduleAiStreamRender();
+          } else if (obj.type === 'compaction') {
+            const comp = {
+              role: 'compaction', content: obj.summary || '', ts: obj.ts || nowLocalIso(),
+              meta: { summarized: obj.summarized, kept: obj.kept, reason: obj.reason || 'auto' },
+            };
+            if (obj.focus) comp.meta.focus = obj.focus;
+            const maxPos = Math.max(0, st.messages.length - 2);
+            const pos = Math.max(0, Math.min(Number(obj.at_index) || 0, maxPos));
+            st.messages.splice(pos, 0, comp);
+            st.dirty = true;
+            assistant.status = '上下文已整理，正在回答…';
+            if (st.renderTimer) { clearTimeout(st.renderTimer); st.renderTimer = null; }
+            renderAiMessages();
+          } else if (obj.type === 'notice') {
+            st.notice = { level: obj.level || 'warn', message: obj.message || '' };
+            renderAiBanner();
+          } else if (obj.type === 'reasoning') {
+            if (assistant.status) assistant.status = '';
+            assistant.reasoning = (assistant.reasoning || '') + (obj.text || '');
+            scheduleAiStreamRender();
           } else if (obj.type === 'delta') {
             if (assistant.status) assistant.status = '';
             assistant.content += obj.text || '';
@@ -3755,6 +4307,22 @@ async function sendAiQuestion(question, opts = {}) {
             assistant.status = '';
           } else if (obj.type === 'done') {
             assistant.status = '';
+            if (Array.isArray(obj.pages)) assistant.pages = obj.pages.slice();
+            if (obj.usage && typeof obj.usage === 'object') { assistant.usage = obj.usage; st.lastUsage = obj.usage; }
+            if (obj.model) assistant.model = obj.model;
+            if (typeof obj.effort === 'string') assistant.effort = obj.effort;
+            if (typeof obj.context_tokens === 'number') {
+              const prev = st.context || {};
+              const cw = prev.context_window || 262144;
+              st.context = {
+                context_window: cw, auto_compact_at: prev.auto_compact_at || Math.floor(cw * 0.9),
+                context_tokens: obj.context_tokens,
+                context_percent: typeof obj.context_percent === 'number'
+                  ? obj.context_percent : Math.round(obj.context_tokens * 1000 / cw) / 10,
+                source: obj.context_source || 'usage',
+              };
+            }
+            updateAiToolbar();
           }
         }
       }
@@ -3772,6 +4340,51 @@ async function sendAiQuestion(question, opts = {}) {
       renderAiMessages();
       scheduleAiSave();
     }
+  }
+}
+
+/** 手动压缩上下文：把较早的对话整理成摘要（可填写摘要重点）。 */
+async function compactAiHistory() {
+  const item = state.current;
+  if (!item) return;
+  const st = state.ai;
+  if (st.streaming) { toast('回答生成中，请稍候或先点「停止」'); return; }
+  if (st.compacting) return;
+  if (!st.messages.length) { toast('还没有可压缩的对话'); return; }
+  let focus = '';
+  try {
+    focus = window.prompt('压缩上下文：把较早的对话整理成摘要。\n可填写希望摘要重点保留的内容（留空则自动总结）：', '');
+  } catch (e) { return; }
+  if (focus === null) return;
+  if (!st.loaded) await loadAiHistory(item);
+  if (!state.current || state.current.id !== item.id) return;
+  const pid = item.id;
+  st.compacting = true;
+  renderAiMessages();
+  try {
+    const body = { history: aiCleanForSave(st.messages) };
+    if (focus.trim()) body.focus = focus.trim().slice(0, 200);
+    const res = await fetch(`/api/paper/${encodeURIComponent(pid)}/chat/compact`, {
+      method: 'POST', headers: HDR_JSON, body: JSON.stringify(body),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (j.error === 'nothing_to_compact') toast('对话还太短，暂时不需要压缩');
+      else toast(j.message || `压缩失败（HTTP ${res.status}）`);
+      return;
+    }
+    if (state.current && state.current.id === pid) {
+      st.messages = Array.isArray(j.messages) ? j.messages : st.messages;
+      if (j.context) st.context = j.context;
+      st.lastUsage = aiLastUsage(st.messages);
+      toast('已压缩上下文');
+      await saveAiHistory();
+    }
+  } catch (e) {
+    toast('压缩失败：' + (e.message || e));
+  } finally {
+    st.compacting = false;
+    if (state.current && state.current.id === pid) renderAiMessages();
   }
 }
 
@@ -3807,6 +4420,7 @@ async function clearAiChat() {
   if (state.ai.streaming) abortAiStream(false);
   if (state.ai.saveTimer) { clearTimeout(state.ai.saveTimer); state.ai.saveTimer = null; }
   state.ai.messages = [];
+  state.ai.notice = null;
   renderAiMessages();
   await putAiHistory(item.id, state.ai, false);
 }
@@ -4017,6 +4631,9 @@ function cloneConfigForEdit() {
     llm_eff_effort: eff.reasoning_effort ?? '',
     llm_key_input: '',
     llm_clear_key: false,
+    ai_context_window: cfg.ai?.context_window ?? 262144,
+    ai_auto_ratio: cfg.ai?.auto_compact_ratio ?? 0.9,
+    ai_send_figures: cfg.ai?.send_figures !== false,
   };
 }
 
@@ -4061,7 +4678,10 @@ function renderSettings() {
   const importRootOpts = d.roots.filter((r) => r.type === 'folder' && r.id)
     .map((r) => `<option value="${escapeHtml(r.id)}" ${d.import_default_root === r.id ? 'selected' : ''}>${escapeHtml(r.name || r.id)}</option>`)
     .join('');
+  const presetOpts = Object.entries(LLM_PRESETS).map(([key, p]) =>
+    `<option value="${key}" ${d.llm_base_url === p.base_url && d.llm_model === p.model ? 'selected' : ''}>${escapeHtml(p.label)}</option>`).join('');
   const html = `
+    <div class="set-group-title">基础</div>
     <section class="set-section" data-section="roots">
       <h3>文献库根</h3>
       <div id="settings-roots">${rootCards || '<div class="form-hint">还没有文件夹根。点击下方按钮添加。</div>'}</div>
@@ -4086,8 +4706,12 @@ function renderSettings() {
       </select></div>
       <span class="form-hint">拖拽导入和未指定目录的导入会保存到该根的 inbox 文件夹（平铺根则保存到根目录顶层）。</span>
     </section>
+    <div class="set-group-title">可选增强</div>
     <section class="set-section" data-section="llm">
       <h3>模型（OpenAI 兼容接口）</h3>
+      <div class="set-row"><span class="set-label">快速填充</span><select id="set-llm-preset" class="input">
+        <option value="">选择预设（可选）…</option>${presetOpts}
+      </select></div>
       <div class="set-row"><span class="set-label">Base URL</span><input id="set-llm-base" class="input" type="text" value="${escapeHtml(d.llm_base_url)}" spellcheck="false"></div>
       <div class="set-row"><span class="set-label">模型名</span><input id="set-llm-model" class="input" type="text" value="${escapeHtml(d.llm_model)}" spellcheck="false"></div>
       <div class="set-row"><span class="set-label">reasoning_effort</span><input id="set-llm-effort" class="input sm" type="text" value="${escapeHtml(d.llm_effort)}" placeholder="留空 = 不发送" spellcheck="false"></div>
@@ -4100,16 +4724,25 @@ function renderSettings() {
       </div>
       <span class="form-hint">Key 只保存在本机配置目录的 llm.env（权限 0600），不会写入 config.json，也不会回传到页面。划词翻译与 AI 问答共用这里的配置。</span>
     </section>
+    <section class="set-section" data-section="ai">
+      <h3>AI 上下文</h3>
+      <div class="set-row"><span class="set-label">上下文窗口（tokens）</span><input id="set-ai-window" class="input sm" type="number" min="8192" max="2000000" step="1024" value="${escapeHtml(String(d.ai_context_window))}"></div>
+      <div class="set-row"><span class="set-label">自动压缩阈值（%）</span><input id="set-ai-ratio" class="input sm" type="number" min="50" max="98" step="1" value="${escapeHtml(String(Math.round(d.ai_auto_ratio * 100)))}"></div>
+      <label class="set-row"><span class="set-label">随全文附带图表页图像</span><input id="set-ai-figures" type="checkbox" ${d.ai_send_figures ? 'checked' : ''}></label>
+      <span class="form-hint">上下文窗口应与所用模型的总上下文长度一致（256K 填 262144）。对话用量接近阈值时会自动把较早的内容整理成摘要，原始消息仍保留可回看。关闭图表页图像可显著减少 tokens 消耗。</span>
+    </section>
     <section class="set-section" data-section="notion">
       <h3>Notion 同步（可选）</h3>
       <label class="set-row"><span class="set-label">启用 Notion 同步</span><input id="set-notion-enabled" type="checkbox" ${d.notion_enabled ? 'checked' : ''}></label>
       <div class="set-row"><span class="set-label">发布脚本路径</span><input id="set-notion-script" class="input" type="text" value="${escapeHtml(d.notion_script)}" placeholder="例如 ~/bin/notion_publish.py" spellcheck="false"></div>
       <span class="form-hint">仅归档型根且笔记带有 Notion 页面信息的论文会显示「同步到 Notion」按钮。</span>
     </section>
+    <div class="set-group-title">高级</div>
     <section class="set-section" data-section="advanced">
       <h3>高级</h3>
       <div class="set-row"><span class="set-label">端口（重启生效）</span><input id="set-port" class="input sm" type="number" min="1" max="65535" value="${escapeHtml(String(d.port))}"></div>
       <div class="set-row"><span class="set-label">配置文件位置</span><span class="set-readonly">${escapeHtml(info.config_dir || '')}</span></div>
+      <div class="set-row"><span class="set-label">新手引导</span><button type="button" class="text-btn" data-action="replay-onboarding">重播新手引导</button></div>
     </section>
   `;
   $('settings-body').innerHTML = html;
@@ -4152,6 +4785,9 @@ function collectSettingsDraft() {
     llm_model: val('set-llm-model').trim(),
     llm_effort: val('set-llm-effort').trim(),
     llm_key_input: val('set-llm-key').trim(),
+    ai_context_window: Number(val('set-ai-window')) || d.ai_context_window,
+    ai_auto_ratio: (Number(val('set-ai-ratio')) || Math.round((d.ai_auto_ratio || 0.9) * 100)) / 100,
+    ai_send_figures: chk('set-ai-figures', d.ai_send_figures),
   };
 }
 
@@ -4167,6 +4803,12 @@ function draftToConfig(d) {
   }));
   const folderIds = new Set(roots.filter((r) => r.type === 'folder' && r.id).map((r) => r.id));
   const defImportRoot = d.import_default_root && folderIds.has(d.import_default_root) ? d.import_default_root : null;
+  const clamp = (v, lo, hi, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
+  };
+  const aiWindow = Math.round(clamp(d.ai_context_window, 8192, 2000000, 262144));
+  const aiRatio = Math.round(clamp(d.ai_auto_ratio, 0.5, 0.98, 0.9) * 100) / 100;
   const cfg = {
     version: 1,
     port: Number(d.port) || 8787,
@@ -4174,6 +4816,7 @@ function draftToConfig(d) {
     note_template: d.note_template,
     import: { max_mb: Number(d.import_max_mb) || 200, arxiv_enabled: !!d.import_arxiv, default_root_id: defImportRoot },
     notion: { enabled: !!d.notion_enabled, publish_script: d.notion_script || null },
+    ai: { context_window: aiWindow, auto_compact_ratio: aiRatio, send_figures: d.ai_send_figures !== false },
   };
   const cur = state.config || {};
   if (d.llm_had_config) cfg.llm = { base_url: d.llm_base_url, model: d.llm_model, reasoning_effort: d.llm_effort };
@@ -4400,13 +5043,9 @@ async function saveNoteBinding() {
 
 /* ---------- first-run wizard ---------- */
 function openWizard() {
-  const eff = (state.configInfo && state.configInfo.effective_llm) || {};
   state.wizard = {
     open: true, step: 0,
-    draft: {
-      pdf: '~/PaperReader/papers', notes: '~/PaperReader/notes', sidecar: false,
-      base_url: eff.base_url || '', model: eff.model || '', effort: eff.reasoning_effort ?? '', api_key: '',
-    },
+    draft: { pdf: '~/PaperReader/papers', notes: '~/PaperReader/notes', sidecar: false },
   };
   $('wizard-modal').classList.remove('hidden');
   setFormMsg('wizard-msg', '');
@@ -4423,25 +5062,19 @@ function renderWizard() {
   const step = w.step;
   const d = w.draft;
   const body = $('wizard-body');
-  const titles = ['欢迎使用 MagicReader', '第 1 步 · PDF 目录', '第 2 步 · 笔记目录', '第 3 步 · 模型连接'];
+  const titles = ['第 1 步 · PDF 目录', '第 2 步 · 笔记目录'];
   $('wizard-title').textContent = titles[step] || '';
   $('wizard-back').classList.toggle('hidden', step === 0);
-  $('wizard-next').textContent = step === 3 ? '完成' : (step === 0 ? '开始配置' : '下一步');
-  $('wizard-skip').textContent = step === 3 ? '跳过' : '跳过配置';
+  $('wizard-next').textContent = step === 1 ? '完成' : '下一步';
+  $('wizard-skip').textContent = '跳过配置';
   if (step === 0) {
-    body.innerHTML = `<div class="wizard-welcome">
-      <div class="big">本地优先的论文阅读器</div>
-      <p>左侧读 PDF，右侧写 Markdown 笔记；笔记就是普通的 .md 文件，可以直接用 Obsidian / VS Code 打开。划词翻译与 AI 问答使用你自己配置的模型 Key。</p>
-      <p>接下来分三步：选择 PDF 文件夹、笔记存放方式、模型连接（可以跳过）。稍后都可以在「设置」里修改。</p>
-    </div>`;
-  } else if (step === 1) {
     body.innerHTML = `<div class="wiz-field">
       <label class="set-label">PDF 文件夹</label>
       <div class="form-row"><input id="wiz-pdf" class="input" type="text" value="${escapeHtml(d.pdf)}" spellcheck="false"><button type="button" class="text-btn" data-wiz="validate" data-target="wiz-pdf" data-msg="wiz-pdf-msg">校验</button></div>
       <div class="form-msg" id="wiz-pdf-msg"></div>
       <div class="form-hint">会递归扫描该文件夹及其子文件夹中的 PDF 文件。目录不存在时，保存配置时会自动创建。</div>
     </div>`;
-  } else if (step === 2) {
+  } else {
     body.innerHTML = `<div class="wiz-field">
       <label class="set-label">笔记目录</label>
       <div class="form-row"><input id="wiz-notes" class="input" type="text" value="${escapeHtml(d.notes)}" spellcheck="false" ${d.sidecar ? 'disabled' : ''}><button type="button" class="text-btn" data-wiz="validate" data-target="wiz-notes" data-msg="wiz-notes-msg" ${d.sidecar ? 'disabled' : ''}>校验</button></div>
@@ -4450,19 +5083,6 @@ function renderWizard() {
       <label class="set-row inline"><input id="wiz-sidecar" type="checkbox" ${d.sidecar ? 'checked' : ''}><span>改为与 PDF 同目录（sidecar）</span></label>
       <div class="form-hint">开启后，新笔记与截图资产直接保存在 PDF 旁边（&lt;同名&gt;.md）。</div>
     </div>`;
-  } else {
-    body.innerHTML = `<div class="wiz-field">
-      <div class="form-hint">可选：填写 OpenAI 兼容的模型接口，用于划词翻译与 AI 问答。也可以稍后在「设置 → 模型」里配置。</div>
-      <label class="set-label">Base URL</label>
-      <input id="wiz-base" class="input" type="text" value="${escapeHtml(d.base_url)}" spellcheck="false">
-      <label class="set-label">模型名</label>
-      <input id="wiz-model" class="input" type="text" value="${escapeHtml(d.model)}" spellcheck="false">
-      <label class="set-label">reasoning_effort（可留空）</label>
-      <input id="wiz-effort" class="input sm" type="text" value="${escapeHtml(d.effort)}" spellcheck="false">
-      <label class="set-label">API Key</label>
-      <input id="wiz-key" class="input" type="password" value="" autocomplete="new-password" placeholder="只保存在本机 llm.env（0600）">
-      <div class="form-row"><button type="button" class="text-btn" data-wiz="test-llm">测试连接</button><span id="wiz-llm-msg" class="form-msg"></span></div>
-    </div>`;
   }
 }
 
@@ -4470,26 +5090,20 @@ function collectWizardStep() {
   const w = state.wizard;
   if (!w.open) return;
   const d = w.draft;
-  if (w.step === 1) {
+  if (w.step === 0) {
     const el = $('wiz-pdf'); if (el) d.pdf = el.value.trim();
-  } else if (w.step === 2) {
+  } else if (w.step === 1) {
     const el = $('wiz-notes'); if (el) d.notes = el.value.trim();
     const sc = $('wiz-sidecar'); if (sc) d.sidecar = sc.checked;
-  } else if (w.step === 3) {
-    const get = (id) => { const el = $(id); return el ? el.value.trim() : null; };
-    const base = get('wiz-base'); if (base !== null && base) d.base_url = base;
-    const model = get('wiz-model'); if (model !== null && model) d.model = model;
-    const effort = get('wiz-effort'); if (effort !== null) d.effort = effort;
-    const key = get('wiz-key'); if (key !== null) d.api_key = key;
   }
 }
 
 function wizardNext() {
   const w = state.wizard;
   collectWizardStep();
-  if (w.step === 1 && !w.draft.pdf) { setFormMsg('wizard-msg', '请填写 PDF 文件夹', true); return; }
-  if (w.step === 2 && !w.draft.sidecar && !w.draft.notes) { setFormMsg('wizard-msg', '请填写笔记目录，或改为与 PDF 同目录', true); return; }
-  if (w.step >= 3) { wizardFinish(); return; }
+  if (w.step === 0 && !w.draft.pdf) { setFormMsg('wizard-msg', '请填写 PDF 文件夹', true); return; }
+  if (w.step === 1 && !w.draft.sidecar && !w.draft.notes) { setFormMsg('wizard-msg', '请填写笔记目录，或改为与 PDF 同目录', true); return; }
+  if (w.step >= 1) { wizardFinish(); return; }
   w.step++;
   setFormMsg('wizard-msg', '');
   renderWizard();
@@ -4505,8 +5119,6 @@ async function wizardFinish() {
   const w = state.wizard;
   collectWizardStep();
   const d = w.draft;
-  const eff = (state.configInfo && state.configInfo.effective_llm) || {};
-  const hasLlmInput = !!(d.api_key || d.base_url !== (eff.base_url || '') || d.model !== (eff.model || '') || d.effort !== (eff.reasoning_effort ?? ''));
   const root = {
     id: '', type: 'folder', name: 'Papers', path: d.pdf, enabled: true, group_by: 'folder', recursive: true,
     notes_dir: d.sidecar ? null : d.notes, note_mode: d.sidecar ? 'sidecar' : 'mirror', state_dir: null,
@@ -4523,23 +5135,13 @@ async function wizardFinish() {
       setFormMsg('wizard-msg', j.message || `保存失败（HTTP ${r.status}）`, true);
       return;
     }
-    if (hasLlmInput) {
-      const body = { base_url: d.base_url, model: d.model, reasoning_effort: d.effort };
-      if (d.api_key) body.api_key = d.api_key;
-      const r2 = await fetch('/api/config/llm', { method: 'PUT', headers: HDR_JSON, body: JSON.stringify(body) });
-      if (!r2.ok) {
-        const j = await r2.json().catch(() => ({}));
-        setFormMsg('wizard-msg', j.message || `保存模型配置失败（HTTP ${r2.status}）`, true);
-        return;
-      }
-    }
   } catch (e) { setFormMsg('wizard-msg', '保存失败：' + e.message, true); return; }
   closeWizard();
   await loadConfig();
   await loadLibrary();
   await loadHealth();
   if (state.library.length) openInitialPaper(); else showEmptyLibrary();
-  toast('配置已保存');
+  toast('配置已保存，模型 Key 可以稍后在 AI 页里配置');
 }
 
 async function wizardSkip() {
@@ -4555,22 +5157,148 @@ async function wizardSkip() {
   showEmptyLibrary();
 }
 
-async function wizardTestLlm() {
-  collectWizardStep();
-  const d = state.wizard.draft;
-  const out = $('wiz-llm-msg');
-  if (out) { out.textContent = '测试中…'; out.className = 'form-msg'; }
-  const body = { base_url: d.base_url, model: d.model };
-  if (d.api_key) body.api_key = d.api_key;
-  try {
-    const r = await fetch('/api/config/test-llm', { method: 'POST', headers: HDR_JSON, body: JSON.stringify(body) });
-    const j = await r.json().catch(() => ({}));
-    if (out) {
-      out.textContent = j.ok ? `连接成功（${j.latency_ms ?? '?'} ms）` : (j.message || '连接失败');
-      out.className = 'form-msg ' + (j.ok ? 'ok' : 'err');
-    }
-  } catch (e) { if (out) { out.textContent = '连接失败：' + e.message; out.className = 'form-msg err'; } }
+/* ============================== onboarding / checklist ============================== */
+function openOnboarding() {
+  const modal = $('onboarding-modal');
+  if (!modal) return;
+  setFormMsg('onboarding-msg', '');
+  modal.classList.remove('hidden');
 }
+
+function closeOnboarding() {
+  const modal = $('onboarding-modal');
+  if (modal) modal.classList.add('hidden');
+  if (state.setupRequired) showEmptyLibrary();
+}
+
+async function onboardingPickFolder() {
+  closeOnboarding();
+  openWizard();
+}
+
+async function onboardingUseDemo() {
+  const btn = $('onboarding-demo');
+  if (btn && btn.disabled) return;
+  setFormMsg('onboarding-msg', '正在准备示例论文…');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch('/api/onboarding/demo', { method: 'POST', headers: HDR_WRITE });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      setFormMsg('onboarding-msg', j.message || `准备示例论文失败（HTTP ${r.status}）`, true);
+      return;
+    }
+    closeOnboarding();
+    await loadConfig();
+    await loadLibrary();
+    await loadHealth();
+    const demo = state.library.find((x) => String(x.id).startsWith('fld__demo__')) || state.byId.get('demo');
+    if (demo) openPaper(demo.id);
+    else if (state.library.length) openInitialPaper();
+    else showEmptyLibrary();
+    toast('已添加示例论文，开始体验吧');
+  } catch (e) {
+    setFormMsg('onboarding-msg', '准备示例论文失败：' + e.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderChecklist() {
+  const box = $('onboarding-checklist');
+  if (!box) return;
+  const hidden = localStorage.getItem(CHECKLIST_HIDDEN_KEY) === '1';
+  if (state.setupRequired || !state.config || hidden) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  const roots = Array.isArray(state.config.roots) ? state.config.roots : [];
+  const hasOwnRoot = roots.some((r) => r && r.enabled !== false && r.id !== 'demo');
+  const hasKey = llmConfigured();
+  const asked = localStorage.getItem(CHECKLIST_ASKED_KEY) === '1';
+  const items = [
+    { key: 'root', done: hasOwnRoot, label: '添加文献库文件夹' },
+    { key: 'key', done: hasKey, label: '配置模型 Key（可选）' },
+    { key: 'ask', done: asked, label: '打开论文，在 AI 页问第一个问题' },
+  ];
+  const doneCount = items.filter((it) => it.done).length;
+  box.classList.remove('hidden');
+  box.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'checklist-head';
+  const title = document.createElement('span');
+  title.className = 'checklist-title';
+  title.textContent = doneCount === items.length ? '新手清单 · 全部完成' : `新手清单 ${doneCount}/${items.length}`;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'checklist-close';
+  close.title = '收起清单';
+  close.setAttribute('aria-label', '收起清单');
+  close.textContent = '×';
+  close.addEventListener('click', () => {
+    localStorage.setItem(CHECKLIST_HIDDEN_KEY, '1');
+    renderChecklist();
+  });
+  head.append(title, close);
+  box.appendChild(head);
+  for (const it of items) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'checklist-item' + (it.done ? ' done' : '');
+    row.dataset.key = it.key;
+    const mark = document.createElement('span');
+    mark.className = 'checklist-mark';
+    mark.textContent = it.done ? '✓' : '○';
+    const label = document.createElement('span');
+    label.className = 'checklist-label';
+    label.textContent = it.label;
+    row.append(mark, label);
+    row.addEventListener('click', () => {
+      if (it.done) return;
+      if (it.key === 'root') openSettings('roots');
+      else if (it.key === 'key') openSettings('llm');
+      else {
+        if (!state.current) { toast('先在左侧打开一篇论文'); return; }
+        setNoteTab('ai');
+        const input = $('ai-input');
+        if (input) input.focus();
+      }
+    });
+    box.appendChild(row);
+  }
+}
+
+function markFirstAskDone() {
+  if (localStorage.getItem(CHECKLIST_ASKED_KEY) === '1') return;
+  localStorage.setItem(CHECKLIST_ASKED_KEY, '1');
+  renderChecklist();
+}
+
+function renderPdfTip() {
+  const tip = $('pdf-tip');
+  if (!tip) return;
+  if (localStorage.getItem(PDF_TIP_SEEN_KEY) === '1' || !pdfState.doc) {
+    tip.classList.add('hidden');
+    return;
+  }
+  tip.classList.remove('hidden');
+}
+
+function dismissPdfTip() {
+  localStorage.setItem(PDF_TIP_SEEN_KEY, '1');
+  const tip = $('pdf-tip');
+  if (tip) tip.classList.add('hidden');
+}
+
+function replayOnboarding() {
+  localStorage.removeItem(AI_SETUP_DISMISSED_KEY);
+  localStorage.removeItem(CHECKLIST_HIDDEN_KEY);
+  openOnboarding();
+  renderChecklist();
+  updateAiToolbar();
+}
+
 
 /* ============================== import PDF ============================== */
 function importableRoots() {
@@ -4949,6 +5677,16 @@ function bindEvents() {
       const row = card && card.querySelector('[data-notes-dir-row]');
       if (row) row.style.display = t.value === 'mirror' ? '' : 'none';
     }
+    if (t && t.id === 'set-llm-preset') {
+      const p = LLM_PRESETS[t.value];
+      if (p) {
+        const set = (id, v) => { const el = $(id); if (el) el.value = v; };
+        set('set-llm-base', p.base_url);
+        set('set-llm-model', p.model);
+        set('set-llm-effort', p.effort);
+        state.settings.draft = collectSettingsDraft();
+      }
+    }
   });
   $('settings-body').addEventListener('click', async (e) => {
     const btn = e.target.closest ? e.target.closest('button[data-action]') : null;
@@ -4984,6 +5722,9 @@ function bindEvents() {
       renderSettings();
     } else if (action === 'test-llm') {
       testLlmConnection();
+    } else if (action === 'replay-onboarding') {
+      closeSettings();
+      replayOnboarding();
     }
   });
   $('nb-close').addEventListener('click', closeBindNoteModal);
@@ -5010,10 +5751,12 @@ function bindEvents() {
       const input = $(btn.dataset.target);
       const msg = $(btn.dataset.msg);
       await validatePathFor(input, msg, 'dir');
-    } else if (btn.dataset.wiz === 'test-llm') {
-      wizardTestLlm();
     }
   });
+  $('onboarding-pick-folder').addEventListener('click', onboardingPickFolder);
+  $('onboarding-demo').addEventListener('click', onboardingUseDemo);
+  $('onboarding-close').addEventListener('click', closeOnboarding);
+  $('pdf-tip-close').addEventListener('click', dismissPdfTip);
 
   $('btn-toggle-edit').addEventListener('click', toggleEdit);
   $('btn-new-note').addEventListener('click', createBlankNote);
@@ -5214,6 +5957,21 @@ function bindEvents() {
   $('ai-input').addEventListener('input', autosizeAiInput);
   $('ai-stop').addEventListener('click', () => abortAiStream());
   $('ai-clear').addEventListener('click', clearAiChat);
+  $('ai-messages').addEventListener('click', async (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest('.ai-code-copy') : null;
+    if (!btn) return;
+    const code = btn.closest('.ai-code')?.querySelector('pre code');
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code.innerText);
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = '复制'; }, 1200);
+    } catch (err) {
+      toast('复制失败');
+    }
+  });
+  const compactBtn = $('ai-compact');
+  if (compactBtn) compactBtn.addEventListener('click', compactAiHistory);
   $('btn-annotations').addEventListener('click', () => toggleAnnPanel());
   $('ann-panel-close').addEventListener('click', () => toggleAnnPanel(false));
   $('btn-crop').addEventListener('click', () => { if (state.crop.active) exitCropMode(); else enterCropMode(); });
@@ -5321,6 +6079,10 @@ function bindEvents() {
       if (!$('import-modal').classList.contains('hidden')) { closeImportDialog(); return; }
       if (!$('settings-modal').classList.contains('hidden')) { closeSettings(); return; }
       if (!$('wizard-modal').classList.contains('hidden')) return;
+      if (!$('onboarding-modal').classList.contains('hidden')) {
+        if (!state.setupRequired) closeOnboarding();
+        return;
+      }
       if (state.ann.popoverId) { closeAnnPopover(); return; }
       if (state.crop.active) { exitCropMode(); return; }
       if (state.cropPreview) { hideCropPreview(); return; }
@@ -5396,6 +6158,7 @@ async function loadHealth() {
     }
     if (state.current) updateNoteToolbar();
     updateAiToolbar();
+    renderChecklist();
   } catch (e) { /* ignore */ }
 }
 
@@ -5452,7 +6215,7 @@ async function init() {
   loadHealth();
   if (state.setupRequired) {
     showEmptyLibrary();
-    openWizard();
+    openOnboarding();
     return;
   }
   openInitialPaper();

@@ -14,7 +14,7 @@
 - **多色高亮与批注**：选中 PDF 文本后浮条弹出 4 个色点、AI 与「译」；点色点即高亮，点高亮出批注框（Markdown 批注、改色、删除、存入笔记）；右侧批注面板按页汇总、点击跳回。高亮坐标归一化存储，缩放、翻页、重渲染都不丢。
 - **截图摘录**：工具栏框选按钮在页面内框选区域 → 从画布抓图存为 PNG 到笔记旁 `assets/` → 预览条可插入笔记（追加 `![摘录 · 第 N 页](assets/...)`），同时进入批注面板。
 - **划词翻译**：选中 PDF 文本 →「译」按钮紧贴选区右下方浮出（或勾选「划选即译」）→ 卡片流式显示译文；相同文本命中本地 SQLite 缓存；「存入笔记」追加 `> [!QUOTE] 原文 · 第 N 页` 引用块。译文卡片可拖动，位置本次会话内记住。
-- **AI 辅读**：右侧「笔记 | AI」页签。划词点「AI」会带着选中文本预填「解释这段」；快捷提问（核心贡献与局限 / 方法要点 / 与 baseline 对比）；流式输出并渲染 Markdown、公式与代码；可停止、可清空。前端按「选中文本 + 当前页 + 首页 + 关键词匹配页」组装上下文并限长（约 12,000 字符，标明 `【第 N 页】`），历史按论文保存在本地。
+- **AI 辅读**：右侧「笔记 | AI」页签。默认把论文全文连同图表页图像（多模态）发给模型精读：打开论文后在浏览器里用 pdf.js 逐页抽取文本、识别并渲染图表页（上限 12 页），生成一次性的上下文包缓存在本地，之后每轮只发问题与历史；历史完整回传（含思考过程）保持多轮连续。内置论文精读系统提示，回答标注原文页码；支持 256K 上下文窗口（可调）与 90% 自动压缩——早期对话整理成结构化摘要后旧消息仍保留可回看，也可手动「压缩上下文」并指定摘要重点。流式输出并渲染 Markdown、公式、代码块（带复制）与表格；思考过程可折叠；空状态提供 4 张意图卡片；消息带参考页码、缓存命中率与复制操作；划词点「AI」会带着选中文本提问，当前页是图表页时会自动附图。论文过大超出预算时自动切换为按页节选并提示。历史与上下文用量按论文保存在本地。
 - **PDF 全文搜索**：`⌘F` 浮动搜索框，边输边搜并统计命中数，`Enter` / `⇧Enter` 或按钮跳转定位。
 - **库管理与导入**：多根（归档库、通用文件夹库、旧版松散 PDF 目录）；上传 / 拖拽 / arXiv 导入，去重、同名冲突改名、单文件大小限制；按文件夹树或分类折叠分组；重扫、笔记绑定、导入模板。
 - **可选 Notion 同步**：仅当配置了发布脚本且笔记绑定了页面时可用；确认后以流式日志显示进度，退出码 0 后在根目录记录已同步的 etag。
@@ -28,7 +28,7 @@
 | **AI 辅读** | **深色主题** |
 | ![AI 辅读](docs/screenshots/04-ai.png) | ![深色主题](docs/screenshots/05-dark.png) |
 
-截图由 `scripts/make_demo.py` 生成的虚构演示论文与本地 mock 模型接口渲染，不含任何真实论文或个人笔记。
+截图由 `scripts/make_demo.py` 生成的虚构演示论文与本地 mock 模型接口渲染（当前界面版本），不含任何真实论文或个人笔记。
 
 ## 快速开始
 
@@ -39,7 +39,7 @@ pip install -r requirements.txt
 python server.py
 ```
 
-打开 <http://127.0.0.1:8787/>。首次启动进入引导向导，用来添加第一个库根（文件夹根或归档库）并可选配置模型；也可以跳过，之后在右上角「设置」里补充。
+打开 <http://127.0.0.1:8787/>。首次启动只有一项必填：文献库文件夹。首屏可以二选一——「选择我的论文文件夹」进入两步向导（PDF 目录 → 笔记目录），或「先看示例论文」一键把内置演示库加入文献库立刻体验。模型 Key、Notion 同步都是可选增强：未配置 Key 时 AI 页与划词翻译会给出内联引导卡，点击即可去设置；侧栏有 3 项新手清单（添加文件夹 / 配置 Key / 问第一个问题），可在「设置 → 高级 → 重播新手引导」重新打开。
 
 常用参数与环境变量：
 
@@ -114,7 +114,8 @@ python server.py --config-dir demo/config
   ],
   "note_template": "# {title} 阅读笔记\n\n",
   "import": { "max_mb": 200, "arxiv_enabled": true, "default_root_id": null },
-  "notion": { "enabled": false, "publish_script": null }
+  "notion": { "enabled": false, "publish_script": null },
+  "ai": { "context_window": 262144, "auto_compact_ratio": 0.9, "send_figures": true }
 }
 ```
 
@@ -148,7 +149,7 @@ export LLM_API_KEY=sk-...
 # 可选：LLM_BASE_URL、LLM_MODEL、LLM_REASONING_EFFORT
 ```
 
-请求上游时若接口不接受 `reasoning_effort` 会自动去掉该参数重试；不发送 `temperature`。不配置 Key 时，阅读、笔记、高亮批注、截图摘录都可用，翻译与 AI 会提示去设置里填写。
+请求上游时若接口不接受 `reasoning_effort` 会自动去掉该参数重试；不发送 `temperature`。不配置 Key 时，阅读、笔记、高亮批注、截图摘录都可用，翻译与 AI 页会显示内联引导卡（可点「去配置模型」或「暂不配置」）。设置页「模型」提供 Kimi Code / OpenAI / DeepSeek 预设快速填充，「测试连接」会把 401/403、404、429、超时、无法连接等失败翻译成可据此排查的提示。
 
 其他环境变量：`PAPER_READER_CONFIG`（配置目录）、`PAPER_READER_PORT`；旧版兼容：`PAPER_READER_ARCHIVE`、`PAPER_READER_LOOSE`、`PAPER_READER_PUBLISH_SCRIPT`。
 
@@ -170,7 +171,7 @@ export LLM_API_KEY=sk-...
 - 服务只监听 `127.0.0.1`，默认不对局域网或公网开放；所有非 GET 的 `/api/*` 请求要求 `X-Paper-Reader: 1` 请求头，用于防跨站请求。
 - 论文、笔记、批注、AI 对话历史、翻译缓存全部保存在本机文件（`config.json` 指定的根与配置目录）。
 - API Key 保存在 `<config_dir>/llm.env`（0600）或你的环境变量中，只在后端发往你配置的模型服务。
-- 只有翻译与 AI 问答会把文本发给你配置的模型服务：翻译发送选中文本（及可选的论文标题、页码），AI 会发送论文标题、组装好的上下文（含选中文本与若干页文本）以及最近几轮对话。不需要这些功能时不要配置 Key 即可。
+- 只有翻译与 AI 问答会把内容发给你配置的模型服务：翻译发送选中文本（及可选的论文标题、页码）；AI 会发送论文标题、论文全文（文本上限约 190 万字符）与图表页图像（若 `ai.send_figures` 为 true，上限 12 页）、当前选中文本以及本论文的对话历史。不需要这些功能时不要配置 Key 即可；不想发送图表图像可在「设置 → AI 上下文」关闭。
 - arXiv 导入会向 `arxiv.org` 发起查询；Notion 同步只在你确认后调用你配置的外部脚本。
 
 ## 接口速览
@@ -189,12 +190,16 @@ export LLM_API_KEY=sk-...
 | GET | `/api/paper/{pid}/pdf` / `/api/paper/{pid}/asset/{rel}` | PDF 与笔记图片/资产 |
 | POST / DELETE | `/api/paper/{pid}/assets` / `.../assets/{rel}` | 上传截图摘录 PNG / 删除 |
 | GET / PUT | `/api/paper/{pid}/annotations` | 高亮与批注（etag 冲突返回 409） |
-| GET / PUT | `/api/paper/{pid}/chat` | AI 对话历史（`{messages, base_etag}`，冲突返回 409） |
+| GET / PUT | `/api/paper/{pid}/chat` | AI 对话历史（`{messages, base_etag, context?}`，冲突返回 409；`context` 为上下文用量快照） |
+| GET / POST | `/api/paper/{pid}/ai-context` | AI 上下文包：GET 取 manifest（`ready`、文本、图表页图像列表、`sig`），POST 上传文本与图表页 JPEG（按 `sig` 复用） |
+| POST | `/api/paper/{pid}/ai-image` | 上传单张图表页图像（用于当前页附图），返回 `img-<sha1前16>`，同字节重复上传保持前缀稳定 |
+| POST | `/api/paper/{pid}/chat/compact` | 手动压缩对话历史（可带 `focus` 摘要重点），返回 `{ok, compaction, messages, usage, context}` |
 | POST | `/api/paper/{pid}/sync` | 同步到 Notion（NDJSON 流式日志） |
 | POST | `/api/translate` | 划词翻译（`{text, paper_id?, title?, page?}`，SSE 流） |
-| POST | `/api/chat` | AI 辅读（`{paper_id?, title?, question, context, selected_text?, history?}`，SSE 流） |
+| POST | `/api/chat` | AI 辅读（`{paper_id, title, question, context?, selected_text?, history?, current_page?, extra_images?}`，SSE 流） |
+| POST | `/api/onboarding/demo` | 首次引导「先看示例论文」：把内置演示库复制到配置目录并加入文献库 |
 
-SSE 事件顺序为 `meta` → 若干 `delta` → `done`（出错时为 `error`）。
+`/api/chat` 的 SSE 事件：`meta`（模型 / 生效 effort / 上下文用量 / 是否将压缩）→ 可选的 `compaction`（自动压缩摘要）→ `notice`（如论文过大切换节选）→ 若干 `reasoning`（思考过程）与 `delta`（正文）→ `done`（页码、用量、上下文用量）；出错时为 `error`。请求可带 `stream_options.include_usage` 与 `prompt_cache_options`（`mode: "implicit"`、`ttl: "5m"`，上游返回 400 时自动去掉重试）。
 
 ## 开发与测试
 
@@ -203,7 +208,7 @@ pip install -r requirements.txt pytest
 python -m pytest tests -q
 ```
 
-测试共 81 项（`tests/test_server.py`、`test_config_roots.py`、`test_import.py`、`test_annotations.py`、`test_assets.py`、`test_chat.py`），全部使用临时目录与本地 mock 上游（arXiv、OpenAI 兼容接口），不访问网络、不改动真实数据。代码结构与贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+测试共 97 项（`tests/test_server.py`、`test_config_roots.py`、`test_import.py`、`test_annotations.py`、`test_assets.py`、`test_chat.py`），全部使用临时目录与本地 mock 上游（arXiv、OpenAI 兼容接口），不访问网络、不改动真实数据。代码结构与贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 目录结构
 
@@ -229,13 +234,13 @@ docs/screenshots/        界面截图
 导入界面支持上传和拖拽；本地 PDF 也可以直接放进库根目录后点「重新扫描」。
 
 **AI 回答和翻译用哪个模型？**
-都可以，只要是 OpenAI 兼容的 `/chat/completions` 接口，在「设置 → 模型」里填写地址、模型名与 Key，保存前可点「测试连接」。
+都可以，只要是 OpenAI 兼容的 `/chat/completions` 接口，在「设置 → 模型」里填写地址、模型名与 Key（也可以从预设快速填充），保存前可点「测试连接」。AI 会发送论文全文与图表页图像，建议使用支持长上下文与多模态的模型；如果所用模型上下文较小，可在「设置 → AI 上下文」调小上下文窗口并关闭图表页图像。
 
 **支持哪些浏览器？**
 推荐较新的 Chrome / Edge；Safari 也可用。PDF 渲染和划选基于 pdf.js 与标准 Selection API，不依赖浏览器扩展。
 
 **会发送我的论文到第三方吗？**
-不会主动发送。只有你在使用翻译或 AI 辅读时，相关文本才会发往你在设置里配置的模型服务；Notion 同步仅在你确认后由你配置的脚本执行。
+不会主动发送。只有你在使用翻译或 AI 辅读时，相关内容才会发往你在设置里配置的模型服务（AI 会发送论文全文与图表页图像，可在「设置 → AI 上下文」关闭图像）；Notion 同步仅在你确认后由你配置的脚本执行。
 
 ## License
 
@@ -245,15 +250,17 @@ docs/screenshots/        界面截图
 
 ## English overview
 
-MagicReader is a local-first web app for reading papers: PDF on the left (pdf.js), Markdown notes on the right, stored as plain `.md` files on your disk. It supports in-place editing in the rendered note view with etag conflict detection, multi-color highlights and annotations, screenshot excerpts (saved as PNG assets), selection translation with a local cache, an AI reading assistant with streaming Markdown answers, full-text PDF search, PDF import (upload, drag & drop, arXiv), and optional Notion sync via a user-supplied script.
+MagicReader is a local-first web app for reading papers: PDF on the left (pdf.js), Markdown notes on the right, stored as plain `.md` files on your disk. It supports in-place editing in the rendered note view with etag conflict detection, multi-color highlights and annotations, screenshot excerpts (saved as PNG assets), selection translation with a local cache, an AI reading assistant, full-text PDF search, PDF import (upload, drag & drop, arXiv), and optional Notion sync via a user-supplied script.
 
-The backend is a single FastAPI process listening on `127.0.0.1:8787` by default; the frontend has no build step and all frontend libraries are vendored. Everything—papers, notes, annotations, AI chat history—stays on your machine. Only translation and AI requests send text to the LLM endpoint you configure.
+The AI assistant reads the full paper text together with figure-page images (multimodal), keeps full multi-turn history including reasoning, renders streaming Markdown with formulas, tables and copyable code blocks, and manages a configurable context window (256K by default) with automatic 90% compaction plus manual compaction with a focus hint. First-run onboarding only requires a library folder: pick your own folder or try the bundled demo paper, with optional inline guidance for the model API key.
+
+The backend is a single FastAPI process listening on `127.0.0.1:8787` by default; the frontend has no build step and all frontend libraries are vendored. Everything—papers, notes, annotations, AI chat history—stays on your machine. Only translation and AI requests send content (selected text; for AI, the paper text, figure-page images and conversation history) to the LLM endpoint you configure.
 
 ```bash
 pip install -r requirements.txt
 python server.py                       # http://127.0.0.1:8787/
 python scripts/make_demo.py demo && python server.py --config-dir demo/config   # demo library
-python -m pytest tests -q              # 81 tests, no network
+python -m pytest tests -q              # 97 tests, no network
 ```
 
 See the Chinese sections above and [CONTRIBUTING.md](CONTRIBUTING.md) for configuration, directory conventions, API summary and development notes.

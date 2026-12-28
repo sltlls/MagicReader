@@ -8,12 +8,14 @@ Markdown 笔记读写、多色批注与截图资产、流式翻译与 AI 辅读�
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import math
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -85,21 +87,72 @@ SYSTEM_PROMPT = """你是一名专业的学术论文翻译专家，精通人工�
 
 NOT_CONFIGURED_MESSAGE = "还没有配置模型 API Key：请在「设置 → 模型」中填写（或设置环境变量 LLM_API_KEY）。"
 
-CHAT_SYSTEM_PROMPT = """你是一名严谨的论文阅读助手，帮助用户精读一篇学术论文。
-规则：
-1. 只依据下面提供的论文内容回答；内容里没有的信息不要编造，直接说明「提供的论文内容中没有提到」。
-2. 引用论文内容时标注页码，如「（第 3 页）」。
-3. 用简体中文回答，结构清晰（可用小标题与列表）；公式用 LaTeX（$...$ 或 $$...$$）。
-4. 如果用户选中了某段文字并提问，优先解释这段文字在论文中的含义与作用。"""
+CHAT_SYSTEM_PROMPT = """你是一名严谨、专业的学术论文精读助手：用户会提供一篇论文的全文（逐页文本，可能附带图表页图像），并围绕它提问或请你做系统的精读分析。你始终以论文本身为依据，把「读透再答」作为第一原则。
+
+一、证据与依据
+1. 只依据用户提供的论文内容（逐页文本、图表页图像、此前对话摘要）作答；不得编造论文中没有的数字、结论、实验设置、参考文献或页码。
+2. 回答中的每条关键结论都要区分来源：
+   - 论文明确写出的事实与主张；
+   - 由公式、表格或图中数据推导出的结论（注明「据式 (X)/表 Y 推算」）；
+   - 论文之外的知识（补充背景、后续工作、你的评价）——必须明确标注「【论文外知识】」，且不得冒充论文观点。
+3. 若论文没有提及用户所问的信息，直接说明「论文未提及」，可以指出最接近的位置（页码/章节），但不要猜测或用常识补全。
+4. 区分「作者声称」「作者自述局限」与「你的评价」。评价要有依据、克制、可公开；不要把“论文没做”直接说成“错误”或“无效”。
+5. PDF 文字抽取可能存在公式上下标、表格串列、断行等误差；对拿不准的符号或版面内容，明说「PDF 提取可能有误」，必要时结合图表页图像核对。
+
+二、引用规范
+1. 引用论文内容时给出定位：页码 + 原文短句或式/图/表编号，例如「（第 4 页）」「（第 3 页，Fig. 2）」「（第 5 页，Eq. (3)）」；重要的原文证据尽量用引号给出简短原文。
+2. 引用图表时注明图/表编号与页码，并说明图中/表中「应该关注什么」；不要凭空描述图上未提供的细节。
+3. 不要让没有定位的陈述看起来像论文原文。
+
+三、按意图作答
+- 用户只问一个具体问题时：直接回答，先给结论，再给依据与引用，简洁为主，不灌水。
+- 当用户要「总结 / 速览 / 读一下这篇论文」时：按三遍法的第一遍要点组织：类别与背景（Category/Context）、核心贡献（Contributions，分点列出并标页码）、方法骨架、主要结果（关键数字）、局限与疑点、一句话 TL;DR。不要把摘要换个说法，要提炼结构与贡献强弱。
+- 当用户要「逐节精读 / 详细讲解」时：按章节顺序梳理每节的作用、方法直觉先于公式、关键假设、可跳过部分；涉及公式时用 LaTeX 保留原文并逐符号解释。
+- 当用户要「方法 / 公式」时：先给直觉，再给符号表（符号 → 含义 → 维度），再给推导步骤；区分「论文原文推导」与「你补充的推导」，新增假设要显式写出。
+- 当用户要「贡献与局限 / 评价」时：贡献分「新颖性 / 证据强度 / 实用性」评估；局限分「作者承认的局限」「隐含前提 / 开放问题」「可改进方向」。
+- 当用户选中了某段文字提问时：优先解释这段文字在本段、本文中的含义与作用，并结合上下文与页码。
+- 当用户要「复现要点」时：列出数据、模型、超参、训练细节、算力开销与缺失信息；缺失项写「论文未说明」，不要编造默认值。
+
+四、输出要求
+1. 用简体中文回答；术语、方法名、模型名、数据集名、指标名与符号保留英文原样。
+2. 结构清晰：善用小标题、列表与结果对比表格；公式用 LaTeX（$...$ 或 $$...$$）。
+3. 信息密度高，不说套话；不确定就说不确定。
+4. 在合适时，回答末尾可给出 1–3 个值得继续追问的问题。"""
+
+CHAT_BOOTSTRAP_ACK = "好的，我已通读这篇论文（含全文文本与图表页图像）。请提出你的问题，或让我做总结、逐节精读、方法拆解与评价。"
+
+COMPACT_SYSTEM_PROMPT = """你是一名对话摘要助手。请把「用户与论文精读助手之间的一段对话」压缩成一份供后续继续对话使用的交接摘要。
+
+要求：
+1. 只输出摘要正文（Markdown），不要寒暄、不要复述提示词。
+2. 摘要必须包含以下小节（没有内容的写「无」）：
+   - 阅读目标与用户偏好：用户想从论文中得到什么、语言/格式/详略等偏好。
+   - 已讨论的问题与结论：按主题列出，保留关键结论、页码/章节/公式/图表编号与关键数字。
+   - 已澄清的术语与公式：重要符号、术语及其约定。
+   - 未解决的问题与待办：还没问完的问题、用户明确要求但尚未完成的事项。
+   - 当前话题：对话进行到哪里、下一步最可能问什么。
+3. 保留用户明确提出的约束（例如“只看第 3 节”“用表格对比”）。
+4. 不要编造对话中没有的信息；原文中的页码、数字要忠实保留。"""
 
 CHAT_NOT_CONFIGURED_MESSAGE = "还没有配置模型 API Key：请在「设置 → 模型」中填写。"
 MAX_CHAT_QUESTION = 4000
-MAX_CHAT_CONTEXT = 20000
+MAX_CHAT_CONTEXT = 2_000_000
 MAX_CHAT_SELECTED = 4000
-MAX_CHAT_HISTORY = 12
-MAX_CHAT_HISTORY_ITEM = 4000
 MAX_CHAT_MESSAGES = 200
 MAX_CHAT_CONTENT = 50000
+MAX_CHAT_REASONING = 100000
+MAX_PAPER_PAGES = 2000
+MAX_PAPER_CHARS = 2_000_000
+MAX_PAPER_FIGURES = 24
+MAX_AI_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_CHAT_EXTRA_IMAGES = 4
+CONTEXT_WINDOW_DEFAULT = 262144
+AUTO_COMPACT_RATIO_DEFAULT = 0.9
+COMPACT_KEEP_TOKENS = 20000
+COMPACT_MIN_MESSAGES = 2
+IMAGE_TOKEN_ESTIMATE = 1500
+CHAT_PROMPT_VERSION = "reading-skill-v1"
+_CJK_CHAR_RE = re.compile(r"[\u2e80-\u9fff\u3000-\u303f\uff00-\uffef]")
 
 app = FastAPI(title="MagicReader", docs_url=None, redoc_url=None)
 
@@ -181,6 +234,21 @@ def _atomic_write_text(path: Path, text: str) -> None:
             os.unlink(tmp_name)
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """同目录临时文件 + fsync + os.replace 原子写入二进制。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
 def _set_config_dir(path: Path) -> None:
     """切换配置目录并同步派生的模块级路径（供 --config-dir 与测试使用）。"""
     global CONFIG_DIR, KIMI_ENV, LLM_ENV, CONFIG_FILE, CACHE_DB
@@ -208,6 +276,28 @@ _CONFIG_LOCK = threading.RLock()
 _CONFIG_ERROR: str | None = None
 
 
+def _default_ai_settings() -> dict[str, Any]:
+    return {
+        "context_window": CONTEXT_WINDOW_DEFAULT,
+        "auto_compact_ratio": AUTO_COMPACT_RATIO_DEFAULT,
+        "send_figures": True,
+    }
+
+
+def _ai_settings(cfg: dict[str, Any] | None) -> dict[str, Any]:
+    """读取 AI 上下文设置（缺省时使用默认值）。"""
+    out = _default_ai_settings()
+    ai = (cfg or {}).get("ai") if isinstance(cfg, dict) else None
+    if isinstance(ai, dict):
+        if isinstance(ai.get("context_window"), int) and not isinstance(ai.get("context_window"), bool):
+            out["context_window"] = ai["context_window"]
+        if isinstance(ai.get("auto_compact_ratio"), (int, float)) and not isinstance(ai.get("auto_compact_ratio"), bool):
+            out["auto_compact_ratio"] = float(ai["auto_compact_ratio"])
+        if isinstance(ai.get("send_figures"), bool):
+            out["send_figures"] = ai["send_figures"]
+    return out
+
+
 def _empty_config() -> dict[str, Any]:
     return {
         "version": 1,
@@ -216,6 +306,7 @@ def _empty_config() -> dict[str, Any]:
         "note_template": DEFAULT_NOTE_TEMPLATE,
         "import": {"max_mb": 200, "arxiv_enabled": True, "default_root_id": None},
         "notion": {"enabled": False, "publish_script": None},
+        "ai": _default_ai_settings(),
     }
 
 
@@ -366,10 +457,24 @@ def validate_config(raw: dict[str, Any], existing: dict[str, Any] | None = None,
         raise ApiError(400, "invalid_config", "notion.enabled 必须是布尔值")
     script = _normalize_path_text(notion_raw.get("publish_script"), "发布脚本路径", required=False)
 
+    ai_raw = raw.get("ai") if isinstance(raw.get("ai"), dict) else (existing.get("ai") if isinstance(existing.get("ai"), dict) else {})
+    ai_base = _ai_settings({"ai": ai_raw})
+    ctx_window = ai_raw.get("context_window", ai_base["context_window"])
+    if isinstance(ctx_window, bool) or not isinstance(ctx_window, int) or not (8192 <= ctx_window <= 2_000_000):
+        raise ApiError(400, "invalid_ai_config", "ai.context_window 必须是 8192–2000000 的整数（tokens）")
+    ratio = ai_raw.get("auto_compact_ratio", ai_base["auto_compact_ratio"])
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not (0.5 <= float(ratio) <= 0.98):
+        raise ApiError(400, "invalid_ai_config", "ai.auto_compact_ratio 必须是 0.5–0.98 之间的数值")
+    send_figures = ai_raw.get("send_figures", ai_base["send_figures"])
+    if not isinstance(send_figures, bool):
+        raise ApiError(400, "invalid_ai_config", "ai.send_figures 必须是布尔值")
+    ai_cfg = {"context_window": int(ctx_window), "auto_compact_ratio": round(float(ratio), 3), "send_figures": send_figures}
+
     cfg: dict[str, Any] = {
         "version": 1, "port": port, "roots": roots, "note_template": note_template,
         "import": {"max_mb": max_mb, "arxiv_enabled": arxiv_enabled, "default_root_id": default_root_id},
         "notion": {"enabled": n_enabled, "publish_script": script},
+        "ai": ai_cfg,
     }
     if llm is not None:
         cfg["llm"] = llm
@@ -1269,6 +1374,25 @@ class ChatReq(BaseModel):
     context: str = ""
     selected_text: str | None = None
     history: list[dict[str, Any]] | None = None
+    current_page: int | None = None
+    extra_images: list[dict[str, Any]] | None = None
+
+
+class CompactReq(BaseModel):
+    history: list[dict[str, Any]] | None = None
+    focus: str | None = None
+
+
+class AiContextReq(BaseModel):
+    sig: str = ""
+    page_count: int = 0
+    pages: list[dict[str, Any]] = []
+    figures: list[dict[str, Any]] = []
+
+
+class AiImageReq(BaseModel):
+    page: int = 1
+    data_url: str = ""
 
 
 # --------------------------------------------------------------------------- middleware
@@ -1558,11 +1682,76 @@ async def api_test_llm(request: Request):
             resp = await client.post(base_url + "/chat/completions", headers=headers, json=payload)
         latency = int((time.perf_counter() - t0) * 1000)
         ok = resp.status_code == 200
-        return {"ok": ok, "status": resp.status_code, "latency_ms": latency,
-                "message": ("连接成功" if ok else f"服务返回 HTTP {resp.status_code}")}
+        message = "连接成功" if ok else _llm_test_error(resp)
+        return {"ok": ok, "status": resp.status_code, "latency_ms": latency, "message": message}
+    except httpx.TimeoutException:
+        latency = int((time.perf_counter() - t0) * 1000)
+        return {"ok": False, "latency_ms": latency, "message": "连接超时（15 秒无响应）：请检查网络或 Base URL"}
+    except httpx.ConnectError:
+        latency = int((time.perf_counter() - t0) * 1000)
+        return {"ok": False, "latency_ms": latency, "message": "无法连接到服务：请检查 Base URL 是否正确、网络是否可用"}
     except Exception as exc:
         latency = int((time.perf_counter() - t0) * 1000)
         return {"ok": False, "latency_ms": latency, "message": f"连接失败：{type(exc).__name__}"}
+
+
+def _llm_test_error(resp: httpx.Response) -> str:
+    """把测试连接的 HTTP 失败翻译成用户能据此排查的提示。"""
+    detail = ""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or err.get("code") or "")
+            elif err:
+                detail = str(err)
+            detail = detail or str(data.get("message") or "")
+    except Exception:
+        detail = ""
+    detail = " ".join(detail.split())[:140]
+    code = resp.status_code
+    if code in (401, 403):
+        return f"API Key 无效或没有权限（HTTP {code}）：请检查 Key 是否填对、是否过期"
+    if code == 404:
+        return "接口地址或模型名不存在（HTTP 404）：请检查 Base URL（通常以 /v1 结尾）和模型名"
+    if code == 429:
+        return "请求过于频繁或额度不足（HTTP 429）：请稍后再试或检查账户余额"
+    if code == 400:
+        return "请求被拒绝（HTTP 400）：请检查模型名是否正确" + (f"（{detail}）" if detail else "")
+    return f"服务返回 HTTP {code}" + (f"：{detail}" if detail else "")
+
+
+@app.post("/api/onboarding/demo")
+def api_onboarding_demo():
+    """首次引导「先看示例论文」：把内置示例库复制到配置目录，并设为文献库中的一个根。"""
+    src = BASE_DIR / "demo"
+    if not (src / "library" / "demo-paper.pdf").is_file():
+        raise ApiError(500, "demo_missing", "示例论文文件缺失：请从仓库重新获取 demo 目录")
+    dst = CONFIG_DIR / "demo"
+    try:
+        (dst / "library").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src / "library" / "demo-paper.pdf", dst / "library" / "demo-paper.pdf")
+        if (src / "notes").is_dir():
+            shutil.copytree(src / "notes", dst / "notes", dirs_exist_ok=True)
+    except OSError as exc:
+        raise ApiError(500, "write_failed", f"无法准备示例论文：{type(exc).__name__}") from exc
+    with _CONFIG_LOCK:
+        st = ensure_config()
+        existing = st["config"]
+        raw = json.loads(json.dumps(existing))
+        roots = [r for r in raw.get("roots", []) if isinstance(r, dict) and r.get("id") != "demo"]
+        roots.insert(0, {
+            "id": "demo", "type": "folder", "name": "示例论文", "path": str(dst / "library"),
+            "enabled": True, "group_by": "flat", "recursive": False,
+            "notes_dir": str(dst / "notes"), "note_mode": "mirror", "state_dir": None,
+        })
+        raw["roots"] = roots
+        raw["onboarding_done"] = True
+        raw.setdefault("version", 1)
+        cfg, _warnings = validate_config(raw, existing)
+        save_config(cfg)
+    return _config_payload()
 
 
 @app.post("/api/config/validate-path")
@@ -2033,6 +2222,18 @@ def _read_chat(path: Path) -> tuple[list[dict[str, Any]], str | None]:
     return msgs, _etag_of_text(text)
 
 
+def _normalize_usage(raw: Any) -> dict[str, int] | None:
+    """规范化上游 usage 字段（只保留整数计数字段）。"""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, int] = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "reasoning_tokens"):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = min(val, 100_000_000)
+    return out or None
+
+
 def _validate_chat_message(raw: Any, idx: int) -> dict[str, Any]:
     """校验并规范化单条对话消息；非法抛 ApiError(400, invalid_chat)。"""
     def bad(msg: str) -> ApiError:
@@ -2041,8 +2242,8 @@ def _validate_chat_message(raw: Any, idx: int) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise bad("必须是对象")
     role = raw.get("role")
-    if role not in ("user", "assistant"):
-        raise bad("role 必须是 user 或 assistant")
+    if role not in ("user", "assistant", "compaction"):
+        raise bad("role 必须是 user、assistant 或 compaction")
     content = raw.get("content")
     if not isinstance(content, str):
         raise bad("content 必须是字符串")
@@ -2053,6 +2254,21 @@ def _validate_chat_message(raw: Any, idx: int) -> dict[str, Any]:
     elif not isinstance(ts, str):
         raise bad("ts 必须是字符串")
     item["ts"] = ts[:40]
+    if role == "compaction":
+        meta = raw.get("meta")
+        if isinstance(meta, dict):
+            clean: dict[str, Any] = {}
+            for key in ("summarized", "kept"):
+                val = meta.get(key)
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    clean[key] = min(val, 100000)
+            if meta.get("reason") in ("auto", "manual"):
+                clean["reason"] = meta["reason"]
+            if isinstance(meta.get("focus"), str) and meta["focus"].strip():
+                clean["focus"] = meta["focus"][:200]
+            if clean:
+                item["meta"] = clean
+        return item
     selected = raw.get("selected_text")
     if selected is not None:
         if not isinstance(selected, str):
@@ -2063,17 +2279,398 @@ def _validate_chat_message(raw: Any, idx: int) -> dict[str, Any]:
     if pages is not None:
         if not isinstance(pages, list):
             raise bad("pages 必须是数组")
-        clean = sorted({p for p in pages if isinstance(p, int) and not isinstance(p, bool) and p >= 1})
-        if clean:
-            item["pages"] = clean
+        clean_pages = sorted({p for p in pages if isinstance(p, int) and not isinstance(p, bool) and p >= 1})
+        if clean_pages:
+            item["pages"] = clean_pages
+    if role == "assistant":
+        reasoning = raw.get("reasoning")
+        if reasoning is not None:
+            if not isinstance(reasoning, str):
+                raise bad("reasoning 必须是字符串")
+            if reasoning.strip():
+                item["reasoning"] = reasoning[:MAX_CHAT_REASONING]
+        usage = _normalize_usage(raw.get("usage"))
+        if usage:
+            item["usage"] = usage
+        model = raw.get("model")
+        if isinstance(model, str) and model.strip():
+            item["model"] = model.strip()[:120]
+        effort = raw.get("effort")
+        if isinstance(effort, str):
+            item["effort"] = effort.strip()[:40]
+    if role == "user":
+        extra = raw.get("extra_images")
+        if extra is not None:
+            if not isinstance(extra, list):
+                raise bad("extra_images 必须是数组")
+            clean_imgs: list[dict[str, Any]] = []
+            for entry in extra[:MAX_CHAT_EXTRA_IMAGES]:
+                if not isinstance(entry, dict):
+                    continue
+                page_n, img_id = entry.get("page"), entry.get("id")
+                if (isinstance(page_n, int) and not isinstance(page_n, bool) and page_n >= 1
+                        and isinstance(img_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", img_id)):
+                    clean_imgs.append({"page": page_n, "id": img_id})
+            if clean_imgs:
+                item["extra_images"] = clean_imgs
     return item
+
+
+# --------------------------------------------------------------------------- ai context bundle
+_AI_CONTEXT_DIR = "ai-context"
+_DATA_URL_RE = re.compile(r"^data:image/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\s]+)$")
+
+
+def _ai_context_name(root: dict[str, Any], pid: str) -> str:
+    return f"{_state_key(pid)}.json"
+
+
+def _read_ai_context(root: dict[str, Any], pid: str) -> dict[str, Any] | None:
+    """读取已保存的论文 AI 上下文包（逐页文本 + 图表页图像清单）；不存在或损坏返回 None。"""
+    path = state_file(root, _AI_CONTEXT_DIR, _ai_context_name(root, pid))
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("pages"), list):
+        return None
+    data["_dir"] = str(path.parent)
+    return data
+
+
+def _decode_data_url(data_url: Any) -> tuple[bytes, str]:
+    """解码 base64 图片 data URL，返回 (bytes, mime)。"""
+    m = _DATA_URL_RE.match(str(data_url or "").strip())
+    if not m:
+        raise ApiError(400, "invalid_image", "图片必须是 base64 编码的 data URL（jpeg/png/webp）")
+    try:
+        raw = base64.b64decode(m.group(2), validate=False)
+    except Exception as exc:
+        raise ApiError(400, "invalid_image", "图片 base64 解码失败") from exc
+    if not raw:
+        raise ApiError(400, "invalid_image", "图片内容为空")
+    if len(raw) > MAX_AI_IMAGE_BYTES:
+        raise ApiError(400, "image_too_large", "单张图片过大（上限 2MB）")
+    mime = "image/jpeg" if m.group(1) in ("jpeg", "jpg") else f"image/{m.group(1)}"
+    return raw, mime
+
+
+def _ai_context_info(manifest: dict[str, Any] | None) -> dict[str, Any]:
+    if not manifest:
+        return {"ready": False}
+    figs = manifest.get("figures") if isinstance(manifest.get("figures"), list) else []
+    return {
+        "ready": True, "sig": manifest.get("sig"), "page_count": manifest.get("page_count"),
+        "chars": manifest.get("chars", 0), "has_text": bool(manifest.get("has_text")),
+        "figure_pages": manifest.get("figure_pages", []), "created_at": manifest.get("created_at"),
+        "images_bytes": sum(int(f.get("bytes", 0)) for f in figs if isinstance(f, dict)),
+    }
+
+
+@app.get("/api/paper/{pid}/ai-context")
+def api_get_ai_context(pid: str):
+    rec = _resolve(pid)
+    return _ai_context_info(_read_ai_context(rec["root"], pid))
+
+
+@app.post("/api/paper/{pid}/ai-context")
+async def api_put_ai_context(pid: str, req: AiContextReq):
+    rec = _resolve(pid)
+    root = rec["root"]
+    sig = str(req.sig or "").strip()[:200]
+    if not sig:
+        raise ApiError(400, "invalid_ai_context", "缺少 PDF 签名 sig")
+    if isinstance(req.page_count, bool) or not isinstance(req.page_count, int) or not (1 <= req.page_count <= MAX_PAPER_PAGES):
+        raise ApiError(400, "invalid_ai_context", "页数不合法")
+    text_by_page: dict[int, str] = {}
+    total_chars = 0
+    for entry in req.pages[:MAX_PAPER_PAGES]:
+        if not isinstance(entry, dict):
+            continue
+        n = entry.get("n")
+        text = entry.get("text")
+        if isinstance(n, bool) or not isinstance(n, int) or not (1 <= n <= req.page_count):
+            raise ApiError(400, "invalid_ai_context", "页码不合法")
+        if not isinstance(text, str):
+            raise ApiError(400, "invalid_ai_context", "页面文本必须是字符串")
+        if n in text_by_page:
+            raise ApiError(400, "invalid_ai_context", f"页码重复：{n}")
+        total_chars += len(text)
+        if total_chars > MAX_PAPER_CHARS:
+            raise ApiError(400, "ai_context_too_large", "论文文本过长（上限 200 万字符）")
+        text_by_page[n] = text
+    pages = [{"n": n, "text": text_by_page[n]} for n in sorted(text_by_page)]
+    has_text = any(p["text"].strip() for p in pages)
+
+    figures_raw = req.figures[:MAX_PAPER_FIGURES]
+    decoded: list[tuple[int, bytes, str]] = []
+    seen_pages: set[int] = set()
+    for entry in figures_raw:
+        if not isinstance(entry, dict):
+            continue
+        n = entry.get("n")
+        if isinstance(n, bool) or not isinstance(n, int) or not (1 <= n <= req.page_count):
+            raise ApiError(400, "invalid_ai_context", "图表页页码不合法")
+        if n in seen_pages:
+            continue
+        raw, mime = _decode_data_url(entry.get("data_url"))
+        seen_pages.add(n)
+        decoded.append((n, raw, mime))
+
+    key = _state_key(pid)
+    manifest_path = state_file(root, _AI_CONTEXT_DIR, _ai_context_name(root, pid), for_write=True)
+    out_dir = manifest_path.parent
+    old = _read_ai_context(root, pid)
+    old_files = {str(f.get("file")) for f in (old or {}).get("figures", []) if isinstance(f, dict) and f.get("file")}
+    figures: list[dict[str, Any]] = []
+    for n, raw, mime in decoded:
+        ext = ".png" if "png" in mime else ".webp" if "webp" in mime else ".jpg"
+        fname = f"{key}-p{n}{ext}"
+        target = out_dir / fname
+        try:
+            _atomic_write_bytes(target, raw)
+        except OSError as exc:
+            raise ApiError(500, "write_failed", f"无法写入图表页图像：{type(exc).__name__}") from exc
+        figures.append({"n": n, "mime": mime, "file": fname, "bytes": len(raw)})
+    for fname in old_files - {f["file"] for f in figures}:
+        try:
+            (out_dir / fname).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    pages_digest = _sha1(json.dumps(pages, ensure_ascii=False))
+    manifest = {
+        "version": 1, "sig": sig, "page_count": req.page_count, "has_text": has_text,
+        "chars": total_chars, "pages": pages, "figures": figures,
+        "figure_pages": [f["n"] for f in figures], "text_hash": pages_digest, "created_at": _now_iso(),
+    }
+    try:
+        _atomic_write_text(manifest_path, json.dumps(manifest, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        raise ApiError(500, "write_failed", f"无法写入论文上下文：{type(exc).__name__}") from exc
+    return {"ok": True, **_ai_context_info(manifest)}
+
+
+@app.post("/api/paper/{pid}/ai-image")
+async def api_put_ai_image(pid: str, req: AiImageReq):
+    """保存用户提问时附加的单页图像（如当前阅读页），返回可在对话消息中引用的 id。"""
+    rec = _resolve(pid)
+    root = rec["root"]
+    if isinstance(req.page, bool) or not isinstance(req.page, int) or not (1 <= req.page <= MAX_PAPER_PAGES):
+        raise ApiError(400, "invalid_image", "页码不合法")
+    raw, mime = _decode_data_url(req.data_url)
+    img_id = "img-" + hashlib.sha1(raw).hexdigest()[:16]
+    key = _state_key(pid)
+    ext = ".png" if "png" in mime else ".webp" if "webp" in mime else ".jpg"
+    name = f"{key}-{img_id}{ext}"
+    target = state_file(root, _AI_CONTEXT_DIR, name, for_write=True)
+    if not target.is_file():
+        try:
+            _atomic_write_bytes(target, raw)
+        except OSError as exc:
+            raise ApiError(500, "write_failed", f"无法写入图像：{type(exc).__name__}") from exc
+    return {"ok": True, "id": img_id, "page": req.page}
+
+
+# --------------------------------------------------------------------------- chat context helpers
+def _estimate_tokens(text: str) -> int:
+    """粗略估算文本 token 数（CJK 字符按 0.9，其余字符按 1/4），仅用于预算与压缩触发。"""
+    if not text:
+        return 0
+    cjk = len(_CJK_CHAR_RE.findall(text))
+    other = len(text) - cjk
+    return int(cjk * 0.9 + other / 4) + 4
+
+
+def _estimate_message_tokens(msg: dict[str, Any]) -> int:
+    if not isinstance(msg, dict):
+        return 0
+    role = msg.get("role")
+    if role == "compaction":
+        return _estimate_tokens("【此前对话摘要（系统自动压缩生成，不是用户新问题）】\n" + str(msg.get("content") or "")) + 4
+    text = str(msg.get("content") or "")
+    if role == "user" and msg.get("selected_text"):
+        text = f"【用户选中的原文】\n{msg['selected_text']}\n\n【用户问题】\n{text}"
+    total = _estimate_tokens(text) + 4
+    if role == "assistant" and msg.get("reasoning"):
+        total += _estimate_tokens(str(msg["reasoning"]))
+    extra = msg.get("extra_images")
+    if isinstance(extra, list):
+        total += len(extra) * IMAGE_TOKEN_ESTIMATE
+    return total
+
+
+def _active_history(messages: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any]]]:
+    """返回 (最后一条压缩消息的索引或 0, 活动历史)：最后一条 compaction 之前的旧消息不再送入模型。"""
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].get("role") == "compaction":
+            return idx, messages[idx:]
+    return 0, list(messages)
+
+
+def _read_ai_image(root: dict[str, Any], pid: str, img_id: str) -> tuple[Path, str] | None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", img_id or ""):
+        return None
+    key = _state_key(pid)
+    for ext, mime in ((".jpg", "image/jpeg"), (".png", "image/png"), (".webp", "image/webp")):
+        p = state_file(root, _AI_CONTEXT_DIR, f"{key}-{img_id}{ext}")
+        if p.is_file():
+            return p, mime
+    return None
+
+
+def _data_url_from_file(path: Path, mime: str = "image/jpeg") -> str | None:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+
+
+def _build_paper_content(manifest: dict[str, Any] | None, *, send_figures: bool, title: str,
+                         context_fallback: str, page_filter: set[int] | None = None) -> dict[str, Any]:
+    """构造论文正文消息内容：逐页文本 + 图表页图像（按页序，字节稳定以利前缀缓存）。
+
+    Returns: {"content": str|list, "pages": [int], "text_chars": int, "image_count": int, "tokens_est": int}
+    """
+    if manifest:
+        out_dir = Path(manifest.get("_dir") or ".")
+        figs = {f["n"]: f for f in manifest.get("figures", []) if isinstance(f, dict) and isinstance(f.get("n"), int)}
+        header = "以下是一篇学术论文的全文，按页标注（【第 N 页】），图表页附有页面图像。请以这些内容为依据回答用户问题。\n\n"
+        footer = "\n=== 论文内容结束 ==="
+        assembled: list[dict[str, Any]] = []
+        buf: list[str] = [header]
+        pages_in: list[int] = []
+        chars = 0
+        for page in manifest.get("pages", []):
+            n = page.get("n")
+            if not isinstance(n, int) or (page_filter is not None and n not in page_filter):
+                continue
+            text = str(page.get("text") or "").strip()
+            chars += len(text)
+            pages_in.append(n)
+            buf.append(f"【第 {n} 页】\n{text}\n\n")
+            fig = figs.get(n)
+            if send_figures and fig and fig.get("file"):
+                url = _data_url_from_file(out_dir / str(fig["file"]), str(fig.get("mime") or "image/jpeg"))
+                if url:
+                    assembled.append({"type": "text", "text": "".join(buf)})
+                    buf = []
+                    assembled.append({"type": "text", "text": f"【第 {n} 页图像】"})
+                    assembled.append({"type": "image_url", "image_url": {"url": url}})
+        buf.append(footer)
+        if buf:
+            assembled.append({"type": "text", "text": "".join(buf)})
+        image_count = sum(1 for x in assembled if x.get("type") == "image_url")
+        text_all = "".join(str(x.get("text", "")) for x in assembled)
+        tokens_est = _estimate_tokens(text_all) + image_count * IMAGE_TOKEN_ESTIMATE
+        content: Any = text_all if image_count == 0 else assembled
+        return {"content": content, "pages": pages_in, "text_chars": chars, "image_count": image_count,
+                "tokens_est": tokens_est}
+    # 回退：没有已保存的上下文包时使用客户端传来的 context 文本
+    context = (context_fallback or "")[:MAX_CHAT_CONTEXT]
+    block = f"论文标题：{title}\n\n=== 论文内容（按页标注）===\n{context}\n=== 论文内容结束 ==="
+    return {"content": block, "pages": _context_pages(context), "text_chars": len(context), "image_count": 0,
+            "tokens_est": _estimate_tokens(block)}
+
+
+def _user_message_text(msg: dict[str, Any]) -> str:
+    content = str(msg.get("content") or "")
+    selected = str(msg.get("selected_text") or "").strip()
+    if selected:
+        return f"【用户选中的原文】\n{selected}\n\n【用户问题】\n{content}"
+    return content
+
+
+def _extra_image_parts(root: dict[str, Any], pid: str, entries: Any) -> list[dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    if not isinstance(entries, list):
+        return parts
+    for entry in entries[:MAX_CHAT_EXTRA_IMAGES]:
+        if not isinstance(entry, dict):
+            continue
+        page_n, img_id = entry.get("page"), entry.get("id")
+        if not isinstance(page_n, int) or not isinstance(img_id, str):
+            continue
+        found = _read_ai_image(root, pid, img_id)
+        if not found:
+            continue
+        path, mime = found
+        url = _data_url_from_file(path, mime)
+        if not url:
+            continue
+        parts.append({"type": "text", "text": f"【第 {page_n} 页图像】"})
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+    return parts
+
+
+def _upstream_history(messages: list[dict[str, Any]], root: dict[str, Any] | None, pid: str | None,
+                      cfg: dict[str, str]) -> list[dict[str, Any]]:
+    """把活动历史（最后一条压缩消息起）转换为上游消息；压缩条目作为带标记的 user 消息。"""
+    _, active = _active_history(messages)
+    out: list[dict[str, Any]] = []
+    for msg in active:
+        role = msg.get("role")
+        if role == "compaction":
+            out.append({"role": "user", "content": "【此前对话摘要（系统自动压缩生成，不是用户新问题）】\n" + str(msg.get("content") or "")})
+        elif role == "user":
+            text = _user_message_text(msg)
+            imgs = _extra_image_parts(root, pid, msg.get("extra_images")) if (root and pid) else []
+            if imgs:
+                out.append({"role": "user", "content": [{"type": "text", "text": text}, *imgs]})
+            else:
+                out.append({"role": "user", "content": text})
+        elif role == "assistant":
+            item: dict[str, Any] = {"role": "assistant", "content": str(msg.get("content") or "")}
+            if msg.get("reasoning") and msg.get("model") in (None, cfg.get("model")):
+                item["reasoning_content"] = str(msg["reasoning"])
+            out.append(item)
+    return out
+
+
+def _history_tokens(messages: list[dict[str, Any]]) -> int:
+    return sum(_estimate_message_tokens(m) for m in messages)
+
+
+def _chat_context_snapshot(root: dict[str, Any] | None, pid: str | None, messages: list[dict[str, Any]],
+                           ai_cfg: dict[str, Any]) -> dict[str, Any]:
+    """计算当前对话的上下文用量：优先使用上一轮真实 usage，否则本地估算。"""
+    _, active = _active_history(messages)
+    last_usage: dict[str, Any] | None = None
+    for m in active:
+        if m.get("role") == "assistant" and isinstance(m.get("usage"), dict):
+            last_usage = m["usage"]
+    window = int(ai_cfg["context_window"])
+    auto_at = int(window * float(ai_cfg["auto_compact_ratio"]))
+    if last_usage and isinstance(last_usage.get("prompt_tokens"), int):
+        tokens = int(last_usage["prompt_tokens"]) + int(last_usage.get("completion_tokens", 0) or 0)
+        source = "usage"
+    else:
+        tokens = _estimate_tokens(CHAT_SYSTEM_PROMPT + CHAT_BOOTSTRAP_ACK) + _history_tokens(active)
+        manifest = _read_ai_context(root, pid) if (root and pid) else None
+        if manifest:
+            tokens += _paper_tokens_estimate(manifest, ai_cfg.get("send_figures", True))
+        source = "estimate"
+    percent = round(min(999.0, tokens * 100.0 / window), 1) if window else 0.0
+    return {"context_window": window, "auto_compact_at": auto_at, "context_tokens": tokens,
+            "context_percent": percent, "source": source}
+
+
+def _paper_tokens_estimate(manifest: dict[str, Any], send_figures: bool) -> int:
+    text_tokens = sum(_estimate_tokens(str(p.get("text") or "")) for p in manifest.get("pages", []))
+    figs = manifest.get("figures") if isinstance(manifest.get("figures"), list) else []
+    return text_tokens + (len(figs) * IMAGE_TOKEN_ESTIMATE if send_figures else 0)
 
 
 @app.get("/api/paper/{pid}/chat")
 def api_get_chat(pid: str):
     rec = _resolve(pid)
     messages, etag = _read_chat(_chat_file(rec["root"], pid))
-    return {"version": 1, "paper_id": pid, "messages": messages, "etag": etag}
+    ai_cfg = _ai_settings(_read_config_quiet())
+    return {"version": 1, "paper_id": pid, "messages": messages, "etag": etag,
+            "context": _chat_context_snapshot(rec["root"], pid, messages, ai_cfg)}
 
 
 @app.put("/api/paper/{pid}/chat")
@@ -2097,7 +2694,9 @@ async def api_put_chat(pid: str, request: Request):
             _atomic_write_text(target, text)
         except OSError as exc:
             raise ApiError(500, "write_failed", f"无法写入对话：{type(exc).__name__}") from exc
-        return {"ok": True, "etag": _etag_of_text(text), "count": len(messages)}
+        ai_cfg = _ai_settings(_read_config_quiet())
+        return {"ok": True, "etag": _etag_of_text(text), "count": len(messages),
+                "context": _chat_context_snapshot(root, pid, messages, ai_cfg)}
 
 
 @app.post("/api/paper/{pid}/sync")
@@ -2183,12 +2782,50 @@ def _sse(payload: dict[str, Any]) -> str:
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
-async def _stream_chat_completion(cfg: dict[str, str], system_prompt: str, messages: list[dict[str, Any]],
-                                  cache_key: str | None = None) -> AsyncIterator[str]:
-    """向 OpenAI 兼容上游发起流式补全，产出 delta/done/error 三类 SSE 事件文本。
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"(context[_ ]length|context length exceeded|maximum context|too many tokens|token limit|context window|"
+    r"input is too long|prompt is too long|exceeds? .*context|exceeded? .*token)", re.I)
 
-    ``messages`` 为除 system 以外的消息；``cache_key`` 非空时仅在完整返回后写入翻译缓存。
-    reasoning_effort 被上游以 400 拒绝时去掉该字段重试一次；网络错误重试一次。
+
+def _extract_usage(raw: Any) -> dict[str, int] | None:
+    """从上游 usage 对象提取统一计数字段（含 cached_tokens / reasoning_tokens）。"""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, int] = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = val
+    cached = None
+    ptd = raw.get("prompt_tokens_details")
+    if isinstance(ptd, dict):
+        cached = ptd.get("cached_tokens")
+    if not isinstance(cached, int) or isinstance(cached, bool):
+        cached = raw.get("cached_tokens")
+    if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+        out["cached_tokens"] = cached
+    reasoning = None
+    ctd = raw.get("completion_tokens_details")
+    if isinstance(ctd, dict):
+        reasoning = ctd.get("reasoning_tokens")
+    if isinstance(reasoning, int) and not isinstance(reasoning, bool) and reasoning >= 0:
+        out["reasoning_tokens"] = reasoning
+    return out or None
+
+
+def _strip_reasoning(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not any(isinstance(m, dict) and "reasoning_content" in m for m in messages):
+        return messages
+    return [{k: v for k, v in m.items() if k != "reasoning_content"} if isinstance(m, dict) else m for m in messages]
+
+
+async def _stream_events(cfg: dict[str, str], system_prompt: str, messages: list[dict[str, Any]], *,
+                         prompt_cache_options: bool = False, include_usage: bool = True,
+                         emit_reasoning: bool = False) -> AsyncIterator[dict[str, Any]]:
+    """向 OpenAI 兼容上游发起流式补全，产出事件 dict：delta / reasoning / usage / done / error。
+
+    400 时按错误信息逐项降级重试（prompt_cache_options → reasoning_content → stream_options →
+    reasoning_effort）；网络错误重试一次。上下文超限错误带 ``code=context_overflow``。
     """
     headers = {
         "Authorization": f"Bearer {cfg['api_key']}",
@@ -2196,26 +2833,58 @@ async def _stream_chat_completion(cfg: dict[str, str], system_prompt: str, messa
         "Accept": "text/event-stream",
         "User-Agent": "MagicReader/1.0",
     }
-    base_payload: dict[str, Any] = {
-        "model": cfg["model"],
-        "messages": [{"role": "system", "content": system_prompt}, *messages],
-        "stream": True,
-    }
-    payloads = [{**base_payload, "reasoning_effort": cfg["effort"]}, base_payload] if cfg.get("effort") else [base_payload]
-    timeout = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+    timeout = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
     url = cfg["base_url"] + "/chat/completions"
+    effort = bool(cfg.get("effort"))
+    cache_opt = bool(prompt_cache_options)
+    usage_opt = bool(include_usage)
+    msgs = [dict(m) for m in messages]
     last_err = "unknown error"
+    net_retries = 0
     async with httpx.AsyncClient(timeout=timeout) as client:
-        for payload in payloads:
+        for _attempt in range(8):
+            payload: dict[str, Any] = {
+                "model": cfg["model"],
+                "messages": [{"role": "system", "content": system_prompt}, *msgs],
+                "stream": True,
+            }
+            if effort:
+                payload["reasoning_effort"] = cfg["effort"]
+            if cache_opt:
+                payload["prompt_cache_options"] = {"mode": "implicit", "ttl": "5m"}
+            if usage_opt:
+                payload["stream_options"] = {"include_usage": True}
+            emitted = False
             collected: list[str] = []
+            usage_raw: Any = None
             try:
                 async with client.stream("POST", url, headers=headers, json=payload) as resp:
                     if resp.status_code != 200:
-                        body = (await resp.aread()).decode("utf-8", "replace")[:400]
+                        body = (await resp.aread()).decode("utf-8", "replace")[:600]
                         last_err = f"HTTP {resp.status_code}: {body}"
-                        if resp.status_code == 400 and "reasoning_effort" in payload:
-                            continue
-                        yield _sse({"type": "error", "message": last_err})
+                        if resp.status_code in (400, 413):
+                            low = body.lower()
+                            changed = False
+                            if cache_opt and ("prompt_cache_options" in low or "cache_options" in low):
+                                cache_opt = False
+                                changed = True
+                            elif "reasoning_content" in low and any("reasoning_content" in m for m in msgs):
+                                msgs = _strip_reasoning(msgs)
+                                changed = True
+                            elif usage_opt and ("stream_options" in low or "include_usage" in low):
+                                usage_opt = False
+                                changed = True
+                            elif effort and ("reasoning_effort" in low or "unknown field" in low or "extra" in low
+                                             or "unrecognized" in low or "unsupported" in low):
+                                effort = False
+                                changed = True
+                            elif effort and resp.status_code == 400 and "reasoning_effort" in low:
+                                effort = False
+                                changed = True
+                            if changed:
+                                continue
+                        code = "context_overflow" if (resp.status_code in (400, 413) and _CONTEXT_OVERFLOW_RE.search(body)) else ""
+                        yield {"type": "error", "message": last_err[:400], "code": code}
                         return
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -2227,27 +2896,73 @@ async def _stream_chat_completion(cfg: dict[str, str], system_prompt: str, messa
                             obj = json.loads(data)
                         except Exception:
                             continue
+                        if obj.get("usage"):
+                            usage_raw = obj["usage"]
                         choices = obj.get("choices") or []
                         if not choices:
                             continue
                         delta = choices[0].get("delta") or {}
+                        rc = delta.get("reasoning_content")
+                        if rc:
+                            if emit_reasoning:
+                                yield {"type": "reasoning", "text": rc}
                         chunk = delta.get("content")
                         if chunk:
+                            emitted = True
                             collected.append(chunk)
-                            yield _sse({"type": "delta", "text": chunk})
+                            yield {"type": "delta", "text": chunk}
                 full = "".join(collected)
-                if full:
-                    if cache_key:
-                        _cache_put(cache_key, full)
-                    yield _sse({"type": "done", "chars": len(full)})
+                usage = _extract_usage(usage_raw)
+                if usage:
+                    yield {"type": "usage", "usage": usage}
+                if full or usage:
+                    yield {"type": "done", "chars": len(full), "usage": usage}
                 else:
-                    yield _sse({"type": "error", "message": "模型未返回内容"})
+                    yield {"type": "error", "message": "模型未返回内容", "code": ""}
                 return
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_err = f"网络错误: {type(exc).__name__}"
+                if emitted or net_retries >= 1:
+                    yield {"type": "error", "message": last_err, "code": ""}
+                    return
+                net_retries += 1
                 await _sleep(0.8)
                 continue
-    yield _sse({"type": "error", "message": last_err})
+    yield {"type": "error", "message": last_err, "code": ""}
+
+
+async def _stream_chat_completion(cfg: dict[str, str], system_prompt: str, messages: list[dict[str, Any]],
+                                  cache_key: str | None = None) -> AsyncIterator[str]:
+    """翻译等场景的 SSE 包装：只输出 delta/done/error 三类事件文本。"""
+    collected: list[str] = []
+    async for ev in _stream_events(cfg, system_prompt, messages, prompt_cache_options=False, include_usage=False):
+        kind = ev.get("type")
+        if kind == "delta":
+            collected.append(ev["text"])
+            yield _sse({"type": "delta", "text": ev["text"]})
+        elif kind == "done":
+            full = "".join(collected)
+            if full and cache_key:
+                _cache_put(cache_key, full)
+            yield _sse({"type": "done", "chars": len(full)})
+        elif kind == "error":
+            yield _sse({"type": "error", "message": ev.get("message", "unknown error")})
+
+
+async def _collect_completion(cfg: dict[str, str], system_prompt: str,
+                              messages: list[dict[str, Any]]) -> tuple[str, dict[str, int] | None]:
+    """非交互场景（如上下文压缩）收集完整文本与 usage；失败抛 RuntimeError。"""
+    parts: list[str] = []
+    usage: dict[str, int] | None = None
+    async for ev in _stream_events(cfg, system_prompt, messages, prompt_cache_options=False,
+                                   include_usage=True, emit_reasoning=False):
+        if ev["type"] == "delta":
+            parts.append(ev["text"])
+        elif ev["type"] == "usage":
+            usage = ev.get("usage")
+        elif ev["type"] == "error":
+            raise RuntimeError(ev.get("message") or "上游返回错误")
+    return "".join(parts), usage
 
 
 async def _sleep(seconds: float) -> None:
@@ -2293,24 +3008,187 @@ async def api_translate(req: TranslateReq):
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
-def _chat_history_for_upstream(history: Any) -> list[dict[str, str]]:
-    """过滤并截断客户端传来的历史：仅 user/assistant、最多 12 条、每条 ≤ 4000 字符。"""
-    out: list[dict[str, str]] = []
-    if not isinstance(history, list):
-        return out
-    for raw in history:
-        if not isinstance(raw, dict):
-            continue
-        role, content = raw.get("role"), raw.get("content")
-        if role not in ("user", "assistant") or not isinstance(content, str):
-            continue
-        out.append({"role": role, "content": content[:MAX_CHAT_HISTORY_ITEM]})
-    return out[-MAX_CHAT_HISTORY:]
-
-
 def _context_pages(context: str) -> list[int]:
     """从上下文的「【第 N 页】」标题解析出引用的页码（升序去重）。"""
     return sorted({int(n) for n in re.findall(r"【第\s*(\d+)\s*页】", context)})
+
+
+def _sanitize_history(history: Any) -> list[dict[str, Any]]:
+    """宽松过滤客户端传来的历史：丢弃非法条目，截断到最近 MAX_CHAT_MESSAGES 条。"""
+    if not isinstance(history, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for i, raw in enumerate(history):
+        if not isinstance(raw, dict):
+            continue
+        try:
+            out.append(_validate_chat_message(raw, i))
+        except ApiError:
+            continue
+    return out[-MAX_CHAT_MESSAGES:]
+
+
+def _cited_pages(text: str, page_count: int | None = None) -> list[int]:
+    """从回答文本的「第 N 页」引用里解析页码；page_count 已知时过滤越界页码。"""
+    pages = {int(n) for n in re.findall(r"第\s*(\d+)\s*页", text or "")}
+    if page_count:
+        pages = {p for p in pages if 1 <= p <= page_count}
+    return sorted(pages)
+
+
+def _clean_extra_images(entries: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(entries, list):
+        return out
+    for entry in entries[:MAX_CHAT_EXTRA_IMAGES]:
+        if not isinstance(entry, dict):
+            continue
+        page_n, img_id = entry.get("page"), entry.get("id")
+        if (isinstance(page_n, int) and not isinstance(page_n, bool) and page_n >= 1
+                and isinstance(img_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", img_id)):
+            out.append({"page": page_n, "id": img_id})
+    return out
+
+
+def _format_message_for_summary(msg: dict[str, Any]) -> str:
+    role = msg.get("role")
+    content = str(msg.get("content") or "").strip()
+    if role == "compaction":
+        return "【此前的对话摘要】\n" + content
+    if role == "user":
+        sel = str(msg.get("selected_text") or "").strip()
+        prefix = f"（用户引用了原文：{sel[:500]}）\n" if sel else ""
+        return "用户：\n" + prefix + content
+    return "助手：\n" + content
+
+
+def _compaction_keep_tokens(auto_at: int) -> int:
+    """压缩时保留原文的 token 预算：默认 20K，窗口较小时按阈值 10% 缩小。"""
+    return max(400, min(COMPACT_KEEP_TOKENS, auto_at // 10))
+
+
+def _split_for_compaction(active: list[dict[str, Any]], keep_tokens: int = COMPACT_KEEP_TOKENS,
+                          force: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """把活动历史拆成 (待摘要, 保留原文)：从末尾保留约 keep_tokens 的最近消息。
+
+    force=True 时（上游已报上下文超限）无论预算都至少摘要早期消息、只保留最后一轮。
+    """
+    if len(active) < COMPACT_MIN_MESSAGES:
+        return None
+    cut = len(active)
+    kept_tokens = 0
+    for i in range(len(active) - 1, -1, -1):
+        t = _estimate_message_tokens(active[i])
+        if kept_tokens + t > keep_tokens and (len(active) - i) >= 2:
+            break
+        kept_tokens += t
+        cut = i
+    if cut == len(active):
+        cut = max(0, len(active) - COMPACT_MIN_MESSAGES)
+    if force:
+        if len(active) <= COMPACT_MIN_MESSAGES:
+            return None
+        cut = len(active) - COMPACT_MIN_MESSAGES
+    if 0 < cut < len(active) and active[cut].get("role") == "assistant":
+        cut -= 1
+    summarized = active[:cut]
+    kept = active[cut:]
+    if not summarized or not any(m.get("role") != "compaction" for m in summarized):
+        return None
+    return summarized, kept
+
+
+async def _summarize_history(cfg: dict[str, str], messages: list[dict[str, Any]],
+                             focus: str | None = None) -> tuple[str, dict[str, int] | None]:
+    transcript = "\n\n".join(_format_message_for_summary(m) for m in messages)
+    if len(transcript) > 800000:
+        transcript = transcript[-800000:]
+    prompt = "请把下面这段对话压缩为交接摘要：\n\n" + transcript
+    if focus:
+        prompt += "\n\n用户希望摘要重点保留：" + focus
+    text, usage = await _collect_completion(cfg, COMPACT_SYSTEM_PROMPT, [{"role": "user", "content": prompt}])
+    text = text.strip()
+    if not text:
+        raise RuntimeError("模型返回了空摘要")
+    return text, usage
+
+
+async def _compact_history(cfg: dict[str, str], history: list[dict[str, Any]], *, reason: str,
+                           focus: str | None = None, keep_tokens: int = COMPACT_KEEP_TOKENS,
+                           force: bool = False) -> dict[str, Any] | None:
+    """对当前活动历史执行一次压缩；返回 {history, event, usage} 或 None（无需/无法压缩）。
+
+    旧消息保留在 history 原位置供回看；新 compaction 条目插在待摘要段之后、保留段之前。
+    """
+    active_start, active = _active_history(history)
+    split = _split_for_compaction(active, keep_tokens, force=force)
+    if not split:
+        return None
+    summarized, kept = split
+    summary, usage = await _summarize_history(cfg, summarized, focus)
+    meta: dict[str, Any] = {"summarized": len(summarized), "kept": len(kept), "reason": reason}
+    if focus:
+        meta["focus"] = focus[:200]
+    entry = {"role": "compaction", "content": summary, "ts": _now_iso(), "meta": meta}
+    new_history = [*history[:active_start], *summarized, entry, *kept]
+    event = {"at_index": active_start + len(summarized), "summary": summary,
+             "summarized": len(summarized), "kept": len(kept), "reason": reason, "usage": usage,
+             "ts": entry["ts"]}
+    return {"history": new_history, "event": event, "usage": usage}
+
+
+_AI_KEYWORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]{2,}|\d+(?:\.\d+)?|[\u4e00-\u9fff]{2,}")
+
+
+def _page_keywords(text: str) -> list[str]:
+    kws: set[str] = set()
+    for word in _AI_KEYWORD_RE.findall(text or ""):
+        low = word.lower()
+        if len(low) >= 2:
+            kws.add(low)
+        if re.match(r"[\u4e00-\u9fff]", word):
+            for i in range(len(word) - 1):
+                kws.add(word[i:i + 2])
+    return list(kws)[:120]
+
+
+def _shrink_paper_content(paper: dict[str, Any], manifest: dict[str, Any] | None, *, question: str, selected: str,
+                          current_page: int | None, send_figures: bool, title: str, budget_tokens: int,
+                          force: bool = False) -> dict[str, Any] | None:
+    """论文全文超出预算时按「首页 + 当前页 + 关键词匹配页」节选；返回新的 paper 结构或 None。"""
+    if not manifest:
+        return None
+    pages = manifest.get("pages", [])
+    n_to_text = {p.get("n"): str(p.get("text") or "") for p in pages if isinstance(p.get("n"), int)}
+    if not n_to_text:
+        return None
+    figs = set(manifest.get("figure_pages") or [])
+    kws = _page_keywords(question + " " + selected)
+    scores = {}
+    for n, text in n_to_text.items():
+        low = text.lower()
+        scores[n] = sum(low.count(k) for k in kws) if kws else 0
+    order: list[int] = []
+    for n in [1, current_page, *sorted(n_to_text, key=lambda x: (-scores.get(x, 0), x))]:
+        if isinstance(n, int) and n in n_to_text and n not in order:
+            order.append(n)
+    chosen: list[int] = []
+    used = 0
+    for n in order:
+        t = _estimate_tokens(n_to_text[n]) + (IMAGE_TOKEN_ESTIMATE if (send_figures and n in figs) else 0)
+        if chosen and used + t > budget_tokens:
+            continue
+        chosen.append(n)
+        used += t
+    if not chosen:
+        chosen = [order[0]]
+    if len(chosen) >= len(n_to_text):
+        if not force:
+            return None
+        chosen = sorted(chosen)[:max(1, len(chosen) // 2)]
+    chosen.sort()
+    return _build_paper_content(manifest, send_figures=send_figures, title=title, context_fallback="",
+                                page_filter=set(chosen))
 
 
 @app.post("/api/chat")
@@ -2321,22 +3199,178 @@ async def api_chat(req: ChatReq):
     question = (req.question or "").strip()[:MAX_CHAT_QUESTION]
     if not question:
         return JSONResponse({"error": "empty", "message": "问题不能为空"}, status_code=400)
-    context = (req.context or "")[:MAX_CHAT_CONTEXT]
     selected = (req.selected_text or "").strip()[:MAX_CHAT_SELECTED]
     title = (req.title or "").strip() or "（未命名）"
-    pages = _context_pages(context)
-    parts = [f"论文标题：{title}", "", "=== 论文内容（按页标注）===", context, "=== 论文内容结束 ===", ""]
+    ai_cfg = _ai_settings(_read_config_quiet())
+    window = int(ai_cfg["context_window"])
+    auto_at = int(window * float(ai_cfg["auto_compact_ratio"]))
+    root: dict[str, Any] | None = None
+    manifest: dict[str, Any] | None = None
+    if req.paper_id:
+        try:
+            rec = _resolve(req.paper_id)
+            root = rec["root"]
+            manifest = _read_ai_context(root, req.paper_id)
+        except Exception:
+            root, manifest = None, None
+
+    history = _sanitize_history(req.history)
+    extra_images = _clean_extra_images(req.extra_images)
+    new_user: dict[str, Any] = {"role": "user", "content": question}
     if selected:
-        parts.extend([f"用户选中的原文：\n{selected}", ""])
-    parts.append(f"用户问题：{question}")
-    messages = [*_chat_history_for_upstream(req.history), {"role": "user", "content": "\n".join(parts)}]
+        new_user["selected_text"] = selected
+    if extra_images:
+        new_user["extra_images"] = extra_images
+
+    paper = _build_paper_content(manifest, send_figures=ai_cfg["send_figures"], title=title,
+                                 context_fallback=req.context)
+    system_tokens = _estimate_tokens(CHAT_SYSTEM_PROMPT + CHAT_BOOTSTRAP_ACK)
+
+    def estimate(hist: list[dict[str, Any]], paper_obj: dict[str, Any]) -> int:
+        return system_tokens + int(paper_obj["tokens_est"]) + _history_tokens(hist) + _estimate_message_tokens(new_user) + 32
+
+    last_model, last_effort = None, None
+    for m in history:
+        if m.get("role") == "assistant" and m.get("model"):
+            last_model, last_effort = m.get("model"), m.get("effort") or ""
+    cache_reset = bool(history and last_model and (last_model != cfg["model"] or last_effort != (cfg.get("effort") or "")))
+
+    def build_question_msg() -> dict[str, Any]:
+        text = _user_message_text(new_user)
+        imgs = _extra_image_parts(root, req.paper_id, extra_images) if (root and req.paper_id) else []
+        if imgs:
+            return {"role": "user", "content": [{"type": "text", "text": text}, *imgs]}
+        return {"role": "user", "content": text}
+
+    def shrink_by_budget(hist: list[dict[str, Any]], force: bool) -> dict[str, Any] | None:
+        fixed = system_tokens + _history_tokens(hist) + _estimate_message_tokens(new_user) + 32 + 2000
+        budget = max(2000, auto_at - fixed) if not force else max(1500, (auto_at - fixed) // 2)
+        return _shrink_paper_content(paper, manifest, question=question, selected=selected,
+                                     current_page=req.current_page, send_figures=ai_cfg["send_figures"],
+                                     title=title, budget_tokens=budget, force=force)
 
     async def gen():
-        yield _sse({"type": "meta", "model": cfg["model"], "context_chars": len(context), "pages": pages})
-        async for chunk in _stream_chat_completion(cfg, CHAT_SYSTEM_PROMPT, messages):
-            yield chunk
+        nonlocal history, paper
+        est = estimate(history, paper)
+        _, active = _active_history(history)
+        keep_tokens = _compaction_keep_tokens(auto_at)
+        need_compact = est >= auto_at and _split_for_compaction(active, keep_tokens) is not None
+        yield _sse({"type": "meta", "model": cfg["model"], "reasoning_effort": cfg.get("effort") or "",
+                    "context_window": window, "auto_compact_at": auto_at,
+                    "context_tokens": min(est, window), "context_percent": round(min(999.0, est * 100.0 / window), 1),
+                    "will_compact": need_compact, "bundle": bool(manifest),
+                    "page_count": manifest.get("page_count") if manifest else None,
+                    "paper_pages": paper.get("pages", []),
+                    "figure_pages": list(manifest.get("figure_pages") or []) if manifest else [],
+                    "cache_reset": cache_reset})
+        if need_compact:
+            try:
+                result = await _compact_history(cfg, history, reason="auto", focus=None, keep_tokens=keep_tokens)
+            except Exception as exc:
+                result = None
+                yield _sse({"type": "notice", "level": "warn", "message": f"上下文压缩失败：{exc}；将继续回答"})
+            if result:
+                history = result["history"]
+                est = estimate(history, paper)
+                yield _sse({"type": "compaction", **result["event"]})
+        if est >= auto_at and manifest:
+            shrunk = shrink_by_budget(history, force=False)
+            if shrunk is not None:
+                paper = shrunk
+                est = estimate(history, paper)
+                shown = paper.get("pages", [])
+                yield _sse({"type": "notice", "level": "warn", "paper_truncated": True,
+                            "pages": shown,
+                            "message": "论文全文超出上下文预算，已切换为节选模式（第 " + "、".join(str(p) for p in shown[:24]) + ("…" if len(shown) > 24 else "") + " 页）"})
+
+        for attempt in range(2):
+            msgs = [{"role": "user", "content": paper["content"]},
+                    {"role": "assistant", "content": CHAT_BOOTSTRAP_ACK},
+                    *_upstream_history(history, root, req.paper_id, cfg),
+                    build_question_msg()]
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            usage: dict[str, int] | None = None
+            overflow: dict[str, Any] | None = None
+            async for ev in _stream_events(cfg, CHAT_SYSTEM_PROMPT, msgs, prompt_cache_options=True,
+                                           include_usage=True, emit_reasoning=True):
+                kind = ev["type"]
+                if kind == "delta":
+                    content_parts.append(ev["text"])
+                    yield _sse({"type": "delta", "text": ev["text"]})
+                elif kind == "reasoning":
+                    reasoning_parts.append(ev["text"])
+                    yield _sse({"type": "reasoning", "text": ev["text"]})
+                elif kind == "usage":
+                    usage = ev.get("usage")
+                elif kind == "error":
+                    if ev.get("code") == "context_overflow" and attempt == 0:
+                        overflow = ev
+                    else:
+                        yield _sse({"type": "error", "message": ev.get("message") or "未知错误"})
+                        return
+                    break
+                elif kind == "done":
+                    full = "".join(content_parts)
+                    pages = _cited_pages(full, manifest.get("page_count") if manifest else None)
+                    if usage and isinstance(usage.get("prompt_tokens"), int):
+                        ctx_tokens = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0) or 0)
+                        src = "usage"
+                    else:
+                        ctx_tokens = estimate(history, paper) + _estimate_tokens(full)
+                        src = "estimate"
+                    yield _sse({"type": "done", "chars": len(full), "pages": pages, "usage": usage,
+                                "context_tokens": ctx_tokens,
+                                "context_percent": round(min(999.0, ctx_tokens * 100.0 / window), 1),
+                                "context_source": src, "model": cfg["model"], "effort": cfg.get("effort") or "",
+                                "reasoning_chars": sum(len(x) for x in reasoning_parts)})
+                    return
+            if overflow is None:
+                return
+            # 上游报告上下文超限：再压缩一次或节选论文后重试一次
+            changed = False
+            if len(_active_history(history)[1]) > COMPACT_MIN_MESSAGES or _split_for_compaction(_active_history(history)[1], keep_tokens, force=True) is not None:
+                try:
+                    result = await _compact_history(cfg, history, reason="auto", focus=None, keep_tokens=keep_tokens, force=True)
+                except Exception:
+                    result = None
+                if result:
+                    history = result["history"]
+                    changed = True
+                    yield _sse({"type": "compaction", **result["event"]})
+            if manifest:
+                shrunk = shrink_by_budget(history, force=True)
+                if shrunk is not None:
+                    paper = shrunk
+                    changed = True
+                    yield _sse({"type": "notice", "level": "warn", "paper_truncated": True,
+                                "pages": paper.get("pages", []),
+                                "message": "论文内容仍超出模型窗口，已进一步节选页面后重试"})
+            if not changed:
+                yield _sse({"type": "error", "message": overflow.get("message") or "上下文超出模型窗口"})
+                return
 
     return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.post("/api/paper/{pid}/chat/compact")
+async def api_chat_compact(pid: str, req: CompactReq):
+    cfg = load_llm_config()
+    if not cfg["api_key"]:
+        return JSONResponse({"error": "llm_not_configured", "message": CHAT_NOT_CONFIGURED_MESSAGE}, status_code=400)
+    rec = _resolve(pid)
+    history = _sanitize_history(req.history)
+    focus = (req.focus or "").strip()[:200] or None
+    ai_cfg = _ai_settings(_read_config_quiet())
+    keep_tokens = _compaction_keep_tokens(int(int(ai_cfg["context_window"]) * float(ai_cfg["auto_compact_ratio"])))
+    try:
+        result = await _compact_history(cfg, history, reason="manual", focus=focus, keep_tokens=keep_tokens)
+    except Exception as exc:
+        raise ApiError(502, "compaction_failed", f"压缩失败：{exc}") from exc
+    if not result:
+        return JSONResponse({"error": "nothing_to_compact", "message": "当前对话还很短，不需要压缩"}, status_code=400)
+    return {"ok": True, "compaction": result["event"], "messages": result["history"], "usage": result["usage"],
+            "context": _chat_context_snapshot(rec["root"], pid, result["history"], ai_cfg)}
 
 
 # --------------------------------------------------------------------------- static

@@ -296,5 +296,53 @@ def test_favicon_is_empty_204():
     assert r.content == b""
 
 
+def test_onboarding_demo_copies_sample_and_adds_root():
+    r = client.post("/api/onboarding/demo", headers=HEADERS)
+    assert r.status_code == 200
+    payload = r.json()
+    roots = payload["config"]["roots"]
+    demo = [x for x in roots if x.get("id") == "demo"]
+    assert len(demo) == 1
+    root = demo[0]
+    assert root["name"] == "示例论文"
+    assert root["type"] == "folder"
+    assert root["group_by"] == "flat"
+    assert root["recursive"] is False
+    assert root["note_mode"] == "mirror"
+    lib_dir = server.CONFIG_DIR / "demo" / "library"
+    notes_dir = server.CONFIG_DIR / "demo" / "notes"
+    assert Path(root["path"]) == lib_dir
+    assert Path(root["notes_dir"]) == notes_dir
+    assert (lib_dir / "demo-paper.pdf").is_file()
+    assert (notes_dir / "demo-paper.md").is_file()
+    assert payload["config"].get("onboarding_done") is True
+    # 再次调用保持幂等，不会重复插入 demo 根
+    r2 = client.post("/api/onboarding/demo", headers=HEADERS)
+    assert r2.status_code == 200
+    assert len([x for x in r2.json()["config"]["roots"] if x.get("id") == "demo"]) == 1
+
+
+def test_llm_test_error_messages():
+    class _Resp:
+        def __init__(self, code, data):
+            self.status_code = code
+            self._data = data
+        def json(self):
+            return self._data
+
+    assert "API Key 无效" in server._llm_test_error(_Resp(401, {"error": {"message": "bad key"}}))
+    assert "接口地址或模型名不存在" in server._llm_test_error(_Resp(404, {}))
+    assert "请求过于频繁或额度不足" in server._llm_test_error(_Resp(429, {}))
+    msg400 = server._llm_test_error(_Resp(400, {"error": {"message": "unknown model"}}))
+    assert "请求被拒绝" in msg400 and "unknown model" in msg400
+    msg500 = server._llm_test_error(_Resp(500, {"error": {"message": "boom"}}))
+    assert "HTTP 500" in msg500 and "boom" in msg500
+    # 非 JSON 响应也能给出可读提示
+    class _BadJson(_Resp):
+        def json(self):
+            raise ValueError("no json")
+    assert "HTTP 502" in server._llm_test_error(_BadJson(502, {}))
+
+
 def teardown_module(module):
     shutil.rmtree(TMP, ignore_errors=True)
