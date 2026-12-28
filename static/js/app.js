@@ -6371,6 +6371,7 @@ async function init() {
   applyTheme(localStorage.getItem('paperReader.theme') || 'light');
   setNoteTab(state.noteTab);
   bindEvents();
+  initResizers();
   await loadConfig();
   await loadLibrary();
   loadHealth();
